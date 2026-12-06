@@ -28,10 +28,17 @@ DriveCentric opens leads inside an Angular modal rather than navigating to a sta
 
 ## Installation
 
-1. Clone or download this repository.
+### Option 1: Download Pre-Packaged Zip (Recommended for Managers)
+
+1. Download [releases/drivecentric-lead-deeplink-v0.1.zip](releases/drivecentric-lead-deeplink-v0.1.zip) (or from the [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases) page) and unzip it.
 2. Open `chrome://extensions` in Chrome.
 3. Enable **Developer mode** (top-right).
-4. Click **Load unpacked** and select the `extension/` folder.
+4. Click **Load unpacked** and select the unzipped folder.
+
+### Option 2: From Source
+
+1. Clone this repository.
+2. Open `chrome://extensions` in Chrome, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
 
 > **Note:** If you already had your external web app open before loading the extension, refresh that tab once so Chrome attaches the link interceptor.
 
@@ -90,6 +97,18 @@ Or attach `data-drivecentric-lead` to any clickable element:
   View in DriveCentric
 </button>
 ```
+
+### Native Desktop App (macOS)
+
+If your manager uses a native macOS app (outside Chrome) that opens `drivecentric://` links:
+
+1. Find the extension ID in `chrome://extensions`.
+2. Run the macOS protocol installer script in Terminal:
+   ```bash
+   chmod +x os-protocol/install-macos.sh
+   ./os-protocol/install-macos.sh YOUR_EXTENSION_ID
+   ```
+3. This creates `~/Applications/DriveCentricLauncher.app` and registers the `drivecentric://` URL scheme with macOS Launch Services. Clicking `drivecentric://lead/<leadId>` from any macOS app routes through Chrome's `launcher.html`, focuses the active DriveCentric window/PWA, opens the lead modal, and auto-closes the launcher tab.
 
 ### Native Desktop App (Windows)
 
