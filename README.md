@@ -4,6 +4,14 @@ An unofficial, unaffiliated Manifest V3 Chrome extension that adds `drivecentric
 
 ---
 
+## Why This Exists
+
+DriveCentric does **not** have direct lead URLs that external apps can open—every lead opens inside an in-app Angular modal rather than a shareable route. Because of that, a browser extension that intercepts `drivecentric://` links and invokes DriveCentric's modal opener inside your already-authenticated session is the only way for external tools (appointment history boards, manager dashboards, call logs) to jump straight to a lead from just a Lead ID, without duplicating customer PII outside the CRM.
+
+> **Maintenance note:** Because this extension hooks into DriveCentric's internal Angular dialog service (`openCarousel` / `dialogService.openV2`) rather than a public API, a future DriveCentric frontend release could rename or change those internals. If opening leads stops working after a DriveCentric update, check `extension/shared/drivecentric-main-opener.js` and patch for the new release.
+
+---
+
 ## How It Works
 
 DriveCentric opens leads inside an Angular modal rather than navigating to a static URL. This extension bridges external apps to your signed-in DriveCentric session in three steps:
