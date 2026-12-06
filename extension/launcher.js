@@ -44,12 +44,13 @@ async function run() {
   const extracted = extractLeadIdFromLocation();
   if (!extracted) {
     statusEl.textContent = 'Missing leadId parameter.';
-    errorEl.textContent = 'Expected ?leadId=DC-84921 or ?url=drivecentric://lead/DC-84921';
+    errorEl.textContent =
+      'Expected ?leadId=11111111-1111-4111-8111-111111111111 or ?url=drivecentric://lead/<uuid>';
     errorEl.hidden = false;
     return;
   }
 
-  statusEl.textContent = `Opening lead ${extracted.leadId} in DriveCentric...`;
+  statusEl.textContent = `Opening lead ${extracted.leadId.slice(0, 8)} in DriveCentric...`;
 
   const response = await chrome.runtime.sendMessage({
     type: 'DC_HANDLE_DEEPLINK',
@@ -60,7 +61,7 @@ async function run() {
   });
 
   if (response?.ok) {
-    statusEl.textContent = `Lead ${extracted.leadId} opened. Closing launcher tab...`;
+    statusEl.textContent = `Lead ${extracted.leadId.slice(0, 8)} opened. Closing launcher tab...`;
     setTimeout(() => window.close(), 250);
   } else {
     statusEl.textContent = 'Could not route deeplink.';

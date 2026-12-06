@@ -47,11 +47,5 @@
       "js": ["content/drivecentric-bridge.js"],
       "run_at": "document_idle"
     }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["launcher.html"],
-      "matches": ["<all_urls>"]
-    }
   ]
 }

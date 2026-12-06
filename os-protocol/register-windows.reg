@@ -1,12 +1,14 @@
 Windows Registry Editor Version 5.00
 
-; Optional OS-level protocol handler for NATIVE desktop apps (outside Chrome).
-; If your manager's app runs inside Chrome, you do NOT need this file —
+; Optional OS-level protocol handler for NATIVE desktop apps on Windows (outside Chrome).
+; If your external app runs inside Chrome, you do NOT need this file —
 ; the extension's content script already intercepts drivecentric:// links automatically.
 ;
 ; Setup:
-;   1. Replace YOUR_EXTENSION_ID below with the ID shown in chrome://extensions
-;   2. Double-click this .reg file to register drivecentric:// on Windows
+;   1. Replace YOUR_EXTENSION_ID below with the 32-char ID shown in chrome://extensions
+;   2. If Chrome is installed per-user, update chrome.exe path to:
+;      C:\\Users\\<USER>\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe
+;   3. Double-click this .reg file to register drivecentric:// on Windows
 
 [HKEY_CURRENT_USER\Software\Classes\drivecentric]
 @="URL:DriveCentric Lead Protocol"
@@ -17,4 +19,4 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\Classes\drivecentric\shell\open]
 
 [HKEY_CURRENT_USER\Software\Classes\drivecentric\shell\open\command]
-@="\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" \"chrome-extension://YOUR_EXTENSION_ID/launcher.html?url=%1\""
+@="\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --single-argument \"chrome-extension://YOUR_EXTENSION_ID/launcher.html?url=%1\""

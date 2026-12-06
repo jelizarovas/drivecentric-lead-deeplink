@@ -1,6 +1,6 @@
 # DriveCentric Lead Deeplinks
 
-A Manifest V3 Chrome extension that adds `drivecentric://` deeplink support to open DriveCentric lead modals directly in your active DriveCentric browser tab or installed DriveCentric Chrome PWA window—using only an opaque Lead UUID (no customer PII required in external apps).
+An unofficial, unaffiliated Manifest V3 Chrome extension that adds `drivecentric://` deeplink support to open DriveCentric lead modals directly in your active DriveCentric browser tab or installed DriveCentric Chrome PWA window—using only an opaque Lead UUID (no customer PII required in external apps).
 
 ---
 
@@ -9,26 +9,28 @@ A Manifest V3 Chrome extension that adds `drivecentric://` deeplink support to o
 DriveCentric opens leads inside an Angular modal rather than navigating to a static URL. This extension bridges external apps to your signed-in DriveCentric session in three steps:
 
 1. **Deeplink interception (`extension/content/link-interceptor.js`)**
-   - Intercepts clicks on `drivecentric://...` links (or elements with `data-drivecentric-lead="<uuid>"`) inside any web app open in Chrome before the browser attempts an OS protocol handoff.
-   - For native desktop apps outside Chrome, the extension also includes `launcher.html` and an optional Windows registry handler ([os-protocol/register-windows.reg](os-protocol/register-windows.reg)).
+   - Intercepts trusted user clicks on `drivecentric://...` links (or elements with `data-drivecentric-lead="<uuid>"`) inside any web app open in Chrome before the browser attempts an OS protocol handoff.
+   - For native desktop apps outside Chrome, the extension also includes `launcher.html` plus optional OS protocol handlers for macOS ([os-protocol/install-macos.sh](os-protocol/install-macos.sh)) and Windows ([os-protocol/register-windows.reg](os-protocol/register-windows.reg)).
 2. **Smart tab & PWA routing (`extension/background.js`)**
-   - Searches all open DriveCentric tabs across both regular Chrome windows and installed Chrome PWA/App windows (`https://core.drivecentric.io/*`, `https://*.drivecentric.io/*`, `https://*.drivecentric.com/*`).
+   - Searches all open DriveCentric tabs across both regular Chrome windows and installed Chrome PWA windows (`https://core.drivecentric.io/*`, `https://*.drivecentric.io/*`, `https://*.drivecentric.com/*`).
    - Prioritizes:
-     1. Matching store tab (when a `storeId` is passed and multiple DriveCentric tabs are open)
+     1. Matching store tab (when an optional `storeId` is passed and multiple DriveCentric tabs are open)
      2. Active DriveCentric tab in the last-focused window
      3. Active installed DriveCentric PWA window
      4. Most recently accessed DriveCentric tab
-   - Restores the window if minimized, focuses it, and activates the tab. If no DriveCentric tab is open, opens your configured Fallback URL.
+   - Restores the window if minimized, focuses it, and activates the tab. If no DriveCentric tab is open, opens your configured Fallback URL and waits for Angular to initialize.
 3. **Native Angular modal opening (`extension/shared/drivecentric-main-opener.js`)**
    - Injects into the target DriveCentric tab's `MAIN` world (`frameIds: [0]`), discovers DriveCentric's Angular dialog service via `window.getAllAngularTestabilities()`, and invokes `opener.openCarousel({ index: 0, customerIds: [customerId], dealIds: [""] })`.
    - Works even if the lead is **not** currently rendered in the visible list.
-   - Supports three modal modes in Settings: **Auto-close previous lead** (default), **Stack new lead on top**, or **Require manual close first**.
+   - Supports three modal modes in Settings: **Auto-close previous lead** (default — only closes lead carousels, never unrelated dialogs), **Stack new lead on top**, or **Require manual close first**.
+
+> **Note:** This extension relies on DriveCentric's internal Angular dialog service rather than a public API and is not affiliated with DriveCentric.
 
 ---
 
 ## Installation
 
-### Option 1: Download Pre-Packaged Zip (Recommended for Managers)
+### Option 1: Download Pre-Packaged Zip (Recommended)
 
 1. Download [releases/drivecentric-lead-deeplink-v0.1.zip](releases/drivecentric-lead-deeplink-v0.1.zip) (or from the [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases) page) and unzip it.
 2. Open `chrome://extensions` in Chrome.
@@ -46,7 +48,7 @@ DriveCentric opens leads inside an Angular modal rather than navigating to a sta
 
 ## Supported Deeplink Formats
 
-All of the following link formats are supported:
+`storeId` is completely optional and can be omitted. All of the following link formats are supported:
 
 ```text
 drivecentric://lead/<leadId>
@@ -60,11 +62,9 @@ drivecentric:<leadId>
 web+drivecentric://lead/<leadId>
 ```
 
-For **native desktop apps** (outside Chrome), use the extension launcher URL (copyable from **Tools → Copy launcher URL** in the popup), or register [os-protocol/register-windows.reg](os-protocol/register-windows.reg):
+For **native desktop apps** (outside Chrome), use the OS protocol handlers below, which launch:
 
 ```text
-chrome-extension://<EXTENSION_ID>/launcher.html?leadId=<leadId>
-chrome-extension://<EXTENSION_ID>/launcher.html?leadId=<leadId>&storeId=<storeGuid>
 chrome-extension://<EXTENSION_ID>/launcher.html?url=drivecentric://lead/<leadId>
 ```
 
@@ -82,7 +82,7 @@ Render standard `<a>` tags with your DriveCentric customer/lead UUID:
 </a>
 ```
 
-With an optional store GUID guard (recommended for multi-store groups):
+With an optional store GUID guard (for multi-store setups):
 
 ```html
 <a href="drivecentric://lead/11111111-1111-4111-8111-111111111111?storeId=22222222-2222-4222-8222-222222222222">
@@ -100,21 +100,21 @@ Or attach `data-drivecentric-lead` to any clickable element:
 
 ### Native Desktop App (macOS)
 
-If your manager uses a native macOS app (outside Chrome) that opens `drivecentric://` links:
+If you use a native macOS app (outside Chrome) that opens `drivecentric://` links:
 
-1. Find the extension ID in `chrome://extensions`.
-2. Run the macOS protocol installer script in Terminal:
+1. Find the 32-character extension ID in `chrome://extensions`.
+2. Download [os-protocol/install-macos.sh](os-protocol/install-macos.sh) (also included inside the repo) and run it in Terminal:
    ```bash
    chmod +x os-protocol/install-macos.sh
    ./os-protocol/install-macos.sh YOUR_EXTENSION_ID
    ```
-3. This creates `~/Applications/DriveCentricLauncher.app` and registers the `drivecentric://` URL scheme with macOS Launch Services. Clicking `drivecentric://lead/<leadId>` from any macOS app routes through Chrome's `launcher.html`, focuses the active DriveCentric window/PWA, opens the lead modal, and auto-closes the launcher tab.
+   If the extension is installed in a secondary Chrome profile, pass the profile folder name as a second argument (e.g. `"Profile 1"`).
+3. This builds `~/Applications/DriveCentricLauncher.app` (zero Python dependency—uses built-in macOS `osascript`) and registers the `drivecentric://` URL scheme with Launch Services.
 
 ### Native Desktop App (Windows)
 
-1. Open [os-protocol/register-windows.reg](os-protocol/register-windows.reg) and replace `YOUR_EXTENSION_ID` with the extension ID shown in `chrome://extensions`.
+1. Open [os-protocol/register-windows.reg](os-protocol/register-windows.reg) and replace `YOUR_EXTENSION_ID` with the 32-character ID shown in `chrome://extensions`.
 2. Double-click the `.reg` file to register `drivecentric://` on Windows.
-3. Open `drivecentric://lead/<leadId>` from any desktop app; Chrome routes it through `launcher.html`, focuses your active DriveCentric window, opens the lead modal, and closes the launcher tab automatically.
 
 ---
 
@@ -130,8 +130,8 @@ If your manager uses a native macOS app (outside Chrome) that opens `drivecentri
 
 ### 2. From Your Backend / CRM Integration
 
-- **`leadId` (`customerId`)**: This is DriveCentric's Customer UUID (standard UUID v4, e.g. `11111111-1111-4111-8111-111111111111`). If your appointment/reporting system syncs from DriveCentric webhooks, API, or ADF/CRM exports, store the DriveCentric **Customer GUID** (not the deal ID or external lead ID). You can verify any UUID in seconds using **Tools → Inspect open lead**.
-- **`storeId` (`crmStoreId`)**: DriveCentric's Store GUID (`store.getStoreGuid()`). Optional in deeplinks—if omitted, the extension opens the lead in whichever store is currently signed in. If provided, the extension matches an open tab for that store and refuses to open in the wrong store.
+- **`leadId` (`customerId`)**: DriveCentric's Customer UUID (standard UUID v4, e.g. `11111111-1111-4111-8111-111111111111`). If your appointment or reporting system syncs from DriveCentric, store the DriveCentric **Customer GUID** (not a deal ID or external lead ID). You can verify any UUID using **Tools → Inspect open lead**.
+- **`storeId` (`crmStoreId`)**: DriveCentric's Store GUID (`store.getStoreGuid()`). **Completely optional**—when omitted, the extension opens the lead in whichever store is currently signed in. When provided, the extension matches an open tab for that store and refuses to open in the wrong store.
 
 ---
 
@@ -141,21 +141,21 @@ If your manager uses a native macOS app (outside Chrome) that opens `drivecentri
 - **Destination row:** Shows whether the lead will open in your installed DriveCentric **PWA**, a browser tab, multiple tabs (expandable), or a new fallback tab.
 - **Settings (gear icon, `Esc` to close):**
   - **When another lead modal is open:** `Auto-close previous lead` (default), `Stack new lead on top`, or `Require manual close first`.
-  - **Fallback URL:** URL opened if no DriveCentric tab/PWA is currently open (defaults to `https://core.drivecentric.io/`).
+  - **Fallback URL:** `https://` DriveCentric URL opened if no DriveCentric tab/PWA is currently open (defaults to `https://core.drivecentric.io/`).
   - **Store GUID guard:** Optional default `crmStoreId` applied when a deeplink doesn't specify one.
-- **Recent activity:** Collapsed by default; click any recent UUID to refill the Lead ID input.
+- **Recent activity:** Collapsed by default; stores only lead UUIDs, status, timestamp, and origin (never query strings). Click any recent UUID to refill the Lead ID input.
 
 ---
 
 ## Privacy & PII Note
 
-This extension is designed so secondary apps (appointment boards, manager dashboards, call logs) never need to store or display customer PII. Only an opaque DriveCentric UUID is passed in the link, and all customer data stays inside your authenticated DriveCentric session.
+This extension is designed so secondary apps (appointment boards, dashboards, call logs) do not need to store or display direct customer PII. Only an opaque DriveCentric UUID is passed in the link, and all customer data stays inside your authenticated DriveCentric session.
 
 ---
 
 ## Development & Tests
 
-Run the popup contract and parser tests (requires Node.js 20+):
+Run the test suite (requires Node.js 20+):
 
 ```bash
 node --test tests/popup.test.mjs

@@ -7,15 +7,22 @@ import { parseDriveCentricUrl } from '../extension/shared/deeplink-parser.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
+const manifestJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
 const popupHtml = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
 const popupCss = fs.readFileSync(path.join(ROOT, 'extension/popup.css'), 'utf8');
 const popupJs = fs.readFileSync(path.join(ROOT, 'extension/popup.js'), 'utf8');
+const interceptorJs = fs.readFileSync(path.join(ROOT, 'extension/content/link-interceptor.js'), 'utf8');
+const openerJs = fs.readFileSync(path.join(ROOT, 'extension/shared/drivecentric-main-opener.js'), 'utf8');
+const macScript = fs.readFileSync(path.join(ROOT, 'os-protocol/install-macos.sh'), 'utf8');
 
 test('deeplink parser extracts UUID leadId and optional storeId across all formats', () => {
   const lead = '11111111-1111-4111-8111-111111111111';
   const store = '22222222-2222-4222-8222-222222222222';
 
-  assert.equal(parseDriveCentricUrl(`drivecentric://lead/${lead}`)?.leadId, lead);
+  const bare = parseDriveCentricUrl(`drivecentric://lead/${lead}`);
+  assert.equal(bare?.leadId, lead);
+  assert.equal(bare?.storeId, '');
+
   assert.equal(parseDriveCentricUrl(`drivecentric:/${lead}`)?.leadId, lead);
   assert.equal(parseDriveCentricUrl(`drivecentric://${lead}`)?.leadId, lead);
   assert.equal(parseDriveCentricUrl(`drivecentric:${lead}`)?.leadId, lead);
@@ -28,8 +35,21 @@ test('deeplink parser extracts UUID leadId and optional storeId across all forma
   assert.equal(withPath?.leadId, lead);
   assert.equal(withPath?.storeId, store);
 
+  // Malformed percent sequences should not throw
+  assert.doesNotThrow(() => parseDriveCentricUrl('drivecentric://lead/%E0%A4%A'));
+
   assert.equal(parseDriveCentricUrl('not-a-deeplink'), null);
   assert.equal(parseDriveCentricUrl('drivecentric://'), null);
+});
+
+test('security invariants: trusted clicks, no web_accessible launcher, no innerHTML, no closeAll', () => {
+  assert.equal(manifestJson.web_accessible_resources, undefined);
+  assert.match(interceptorJs, /!event\.isTrusted/);
+  assert.doesNotMatch(interceptorJs, /dataset\.dcDeeplinkExtension/);
+  assert.doesNotMatch(popupJs, /\.innerHTML\s*=/);
+  assert.doesNotMatch(openerJs, /closeAll\s*\(/);
+  assert.doesNotMatch(macScript, /python3/);
+  assert.match(macScript, /\^\[a-p\]\{32\}\$/);
 });
 
 test('popup markup enforces accessibility and single-task hierarchy', () => {

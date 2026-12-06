@@ -1,6 +1,8 @@
 import { parseDriveCentricUrl } from './shared/deeplink-parser.js';
 import { executeDriveCentricRequest } from './shared/drivecentric-main-opener.js';
 
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
 export const DEFAULT_SETTINGS = {
   // Fallback URL when no DriveCentric tab or PWA window is currently open.
   fallbackUrl: 'https://core.drivecentric.io/',
@@ -12,6 +14,38 @@ export const DEFAULT_SETTINGS = {
 
 const RECENT_LOG_LIMIT = 12;
 
+function normalizeUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value.trim()) ? value.trim().toLowerCase() : '';
+}
+
+function sanitizeSource(source) {
+  if (!source || typeof source !== 'string') return 'extension';
+  if (source === 'popup' || source === 'launcher' || source === 'extension' || source === 'web') {
+    return source;
+  }
+  try {
+    return new URL(source).origin;
+  } catch {
+    return 'web';
+  }
+}
+
+export function isDriveCentricUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'core.drivecentric.io' ||
+      host.endsWith('.drivecentric.io') ||
+      host.endsWith('.drivecentric.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function getSettings() {
   const { dcSettings } = await chrome.storage.local.get('dcSettings');
   return { ...DEFAULT_SETTINGS, ...(dcSettings || {}) };
@@ -21,17 +55,17 @@ async function appendLog(entry) {
   const { dcRecentLogs = [] } = await chrome.storage.local.get('dcRecentLogs');
   const next = [
     {
-      ...entry,
+      leadId: entry.leadId,
+      source: sanitizeSource(entry.source),
+      tabId: entry.tabId,
+      action: entry.action,
+      matchedCount: entry.matchedCount,
+      bridgeStatus: entry.bridgeStatus,
       timestamp: new Date().toISOString()
     },
     ...dcRecentLogs
   ].slice(0, RECENT_LOG_LIMIT);
   await chrome.storage.local.set({ dcRecentLogs: next });
-}
-
-function isDriveCentricUrl(url) {
-  if (!url) return false;
-  return /^https:\/\/([a-z0-9-]+\.)?drivecentric\.(io|com)(\/|$)/i.test(url);
 }
 
 function extractOptionalStoreId(rawUrl) {
@@ -78,7 +112,7 @@ async function findBestDriveCentricTab() {
   const scoreTab = (tab) => {
     const inFocused = tab.windowId === focusedWindowId;
     const winType = windowById.get(tab.windowId)?.type;
-    const isInstalledApp = winType === 'app' || winType === 'popup';
+    const isInstalledApp = winType === 'app';
 
     if (inFocused && tab.active) return 5;
     if (tab.active && isInstalledApp) return 4;
@@ -125,6 +159,14 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
 
     const timer = setTimeout(() => finish(false), timeoutMs);
     chrome.tabs.onUpdated.addListener(listener);
+
+    // Check immediately in case the tab already completed before the listener attached.
+    chrome.tabs
+      .get(tabId)
+      .then((tab) => {
+        if (tab?.status === 'complete') finish(true);
+      })
+      .catch(() => finish(false));
   });
 }
 
@@ -158,27 +200,47 @@ async function readTabStoreId(tabId) {
   }
 }
 
-async function openLeadInDriveCentric(tabId, { customerId, crmStoreId, modalBehavior }) {
+async function openLeadInDriveCentric(
+  tabId,
+  { customerId, crmStoreId, modalBehavior, waitForBootstrap = false }
+) {
   await showToastInTab(tabId, `Opening DriveCentric lead ${customerId.slice(0, 8)}...`, 'info');
 
-  const results = await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [0] },
-    world: 'MAIN',
-    func: executeDriveCentricRequest,
-    args: [
-      {
-        action: 'open-target',
-        modalBehavior: modalBehavior || 'auto-close',
-        target: {
-          provider: 'drivecentric',
-          customerId,
-          crmStoreId: crmStoreId || ''
-        }
-      }
-    ]
-  });
+  const maxAttempts = waitForBootstrap ? 30 : 1;
+  let result = { status: 'failed' };
 
-  const result = results?.[0]?.result || { status: 'failed' };
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !isDriveCentricUrl(tab.url)) {
+      return {
+        status: 'sign-in-required',
+        detail: 'Sign in to DriveCentric, then retry.'
+      };
+    }
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: 'MAIN',
+      func: executeDriveCentricRequest,
+      args: [
+        {
+          action: 'open-target',
+          modalBehavior: modalBehavior || 'auto-close',
+          target: {
+            provider: 'drivecentric',
+            customerId,
+            crmStoreId: crmStoreId || ''
+          }
+        }
+      ]
+    });
+
+    result = results?.[0]?.result || { status: 'failed' };
+    if (result.status !== 'unavailable' || attempt === maxAttempts - 1) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
 
   const toastMap = {
     opened: {
@@ -198,12 +260,16 @@ async function openLeadInDriveCentric(tabId, { customerId, crmStoreId, modalBeha
       tone: 'warn'
     },
     busy: { text: 'Another DriveCentric lead open request is already in progress.', tone: 'warn' },
+    'sign-in-required': {
+      text: 'Sign in to DriveCentric, then retry opening the lead.',
+      tone: 'warn'
+    },
     unavailable: {
       text: `DriveCentric Angular opener unavailable${result.detail ? ` (${result.detail})` : ''}.`,
       tone: 'warn'
     },
     'invalid-request': {
-      text: `Invalid lead UUID: ${customerId}`,
+      text: `Invalid request: ${result.detail || customerId}`,
       tone: 'warn'
     },
     failed: {
@@ -220,21 +286,25 @@ async function openLeadInDriveCentric(tabId, { customerId, crmStoreId, modalBeha
 
 async function handleOpenLead({ leadId, storeId, rawUrl, source = 'deeplink' }) {
   const parsed = parseDriveCentricUrl(rawUrl);
-  const normalizedLeadId = (leadId || parsed?.leadId || '').trim();
+  const rawLeadId = (leadId || parsed?.leadId || '').trim();
+  const normalizedLeadId = normalizeUuid(rawLeadId);
   if (!normalizedLeadId) {
-    return { ok: false, error: 'Could not extract a valid leadId.' };
+    return { ok: false, status: 'invalid-request', error: 'Lead ID must be a valid UUID.' };
   }
 
   const settings = await getSettings();
-  const effectiveStoreId = (
-    storeId ||
-    parsed?.storeId ||
-    extractOptionalStoreId(rawUrl) ||
-    settings.crmStoreId ||
-    ''
-  )
-    .trim()
-    .toLowerCase();
+  // storeId is completely optional when omitted/blank, but fail closed if explicitly supplied and malformed.
+  const rawExplicitStore = (storeId || parsed?.storeId || extractOptionalStoreId(rawUrl) || '').trim();
+  const rawSettingStore = (settings.crmStoreId || '').trim();
+  const rawStoreCandidate = rawExplicitStore || rawSettingStore;
+  const effectiveStoreId = rawStoreCandidate ? normalizeUuid(rawStoreCandidate) : '';
+  if (rawStoreCandidate && !effectiveStoreId) {
+    return {
+      ok: false,
+      status: 'invalid-request',
+      error: 'Store ID must be a valid UUID (or leave it empty).'
+    };
+  }
 
   const { targetTab, allMatchingTabs } = await findBestDriveCentricTab();
   let chosenTab = targetTab;
@@ -255,19 +325,39 @@ async function handleOpenLead({ leadId, storeId, rawUrl, source = 'deeplink' }) 
   if (chosenTab) {
     await focusTabAndWindow(chosenTab);
   } else {
-    if (!settings.fallbackUrl) {
-      return { ok: false, error: 'No DriveCentric tab open and no fallback URL configured.' };
+    if (!isDriveCentricUrl(settings.fallbackUrl)) {
+      return {
+        ok: false,
+        status: 'invalid-request',
+        error: 'No DriveCentric tab open. Set a valid DriveCentric Fallback URL in Settings.'
+      };
     }
     createdNewTab = true;
     chosenTab = await chrome.tabs.create({ url: settings.fallbackUrl, active: true });
-    await waitForTabComplete(chosenTab.id);
+    await waitForTabComplete(chosenTab.id, 20000);
     chosenTab = await chrome.tabs.get(chosenTab.id);
+    if (!isDriveCentricUrl(chosenTab.url)) {
+      await appendLog({
+        leadId: normalizedLeadId,
+        source,
+        tabId: chosenTab.id,
+        action: 'opened-new-tab',
+        matchedCount: allMatchingTabs.length,
+        bridgeStatus: 'sign-in-required'
+      });
+      return {
+        ok: false,
+        status: 'sign-in-required',
+        error: 'Sign in to DriveCentric in the opened tab, then retry.'
+      };
+    }
   }
 
   const bridgeResponse = await openLeadInDriveCentric(chosenTab.id, {
     customerId: normalizedLeadId,
     crmStoreId: effectiveStoreId,
-    modalBehavior: settings.modalBehavior || 'auto-close'
+    modalBehavior: settings.modalBehavior || 'auto-close',
+    waitForBootstrap: createdNewTab
   });
 
   const status = bridgeResponse?.status || 'failed';
@@ -290,7 +380,7 @@ async function handleOpenLead({ leadId, storeId, rawUrl, source = 'deeplink' }) 
     createdNewTab,
     matchedCount: allMatchingTabs.length,
     bridgeResponse,
-    error: ok ? undefined : `DriveCentric returned: ${status}`
+    error: ok ? undefined : bridgeResponse?.detail || `DriveCentric returned: ${status}`
   };
 }
 
@@ -395,7 +485,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             id: t.id,
             windowId: t.windowId,
             windowType: winType,
-            isInstalledApp: winType === 'app' || winType === 'popup',
+            isInstalledApp: winType === 'app',
             title: t.title || t.url,
             url: t.url,
             active: t.active,
@@ -409,8 +499,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DC_SAVE_SETTINGS') {
+    const incoming = message.settings || {};
+    const fallbackUrl = typeof incoming.fallbackUrl === 'string' ? incoming.fallbackUrl.trim() : '';
+    const crmStoreId = typeof incoming.crmStoreId === 'string' ? incoming.crmStoreId.trim() : '';
+    const modalBehavior = ['auto-close', 'stack', 'block'].includes(incoming.modalBehavior)
+      ? incoming.modalBehavior
+      : DEFAULT_SETTINGS.modalBehavior;
+
+    if (fallbackUrl && !isDriveCentricUrl(fallbackUrl)) {
+      sendResponse({
+        ok: false,
+        error: 'Fallback URL must be an https:// DriveCentric URL (e.g. https://core.drivecentric.io/).'
+      });
+      return false;
+    }
+
+    if (crmStoreId && !normalizeUuid(crmStoreId)) {
+      sendResponse({
+        ok: false,
+        error: 'Store GUID guard must be a valid UUID or left blank.'
+      });
+      return false;
+    }
+
     chrome.storage.local
-      .set({ dcSettings: { ...DEFAULT_SETTINGS, ...(message.settings || {}) } })
+      .set({
+        dcSettings: {
+          ...DEFAULT_SETTINGS,
+          fallbackUrl,
+          crmStoreId: crmStoreId ? normalizeUuid(crmStoreId) : '',
+          modalBehavior
+        }
+      })
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

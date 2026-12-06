@@ -1,8 +1,14 @@
 (() => {
   if (window.__dcDeeplinkInterceptorInstalled) return;
   window.__dcDeeplinkInterceptorInstalled = true;
-  document.documentElement.dataset.dcDeeplinkExtension = 'active';
-  window.dispatchEvent(new CustomEvent('dc-deeplink-extension-ready'));
+
+  function safeDecode(value) {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
 
   function parseDriveCentricUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -31,8 +37,8 @@
 
     if (leadIdFromQuery) {
       return {
-        leadId: decodeURIComponent(leadIdFromQuery),
-        storeId: storeId ? decodeURIComponent(storeId) : '',
+        leadId: leadIdFromQuery,
+        storeId,
         raw: trimmed
       };
     }
@@ -48,8 +54,8 @@
       const third = segments[2].toLowerCase();
       if (third === 'lead' || third === 'leads' || third === 'customer') {
         return {
-          leadId: decodeURIComponent(segments[3]),
-          storeId: storeId || decodeURIComponent(segments[1]),
+          leadId: safeDecode(segments[3]),
+          storeId: storeId || safeDecode(segments[1]),
           raw: trimmed
         };
       }
@@ -57,15 +63,15 @@
 
     if ((first === 'lead' || first === 'leads' || first === 'open' || first === 'customer') && segments.length >= 2) {
       return {
-        leadId: decodeURIComponent(segments[1]),
-        storeId: storeId ? decodeURIComponent(storeId) : '',
+        leadId: safeDecode(segments[1]),
+        storeId,
         raw: trimmed
       };
     }
 
     return {
-      leadId: decodeURIComponent(segments[0]),
-      storeId: storeId ? decodeURIComponent(storeId) : '',
+      leadId: safeDecode(segments[0]),
+      storeId,
       raw: trimmed
     };
   }
@@ -122,11 +128,12 @@
     return null;
   }
 
-  // Capture-phase click listener prevents Chrome from trying to hand off drivecentric: to the OS.
+  // Capture-phase click listener prevents Chrome from handing drivecentric: to the OS.
+  // Require event.isTrusted so web pages cannot trigger CRM actions via synthetic clicks.
   document.addEventListener(
     'click',
     (event) => {
-      if (event.defaultPrevented || event.button !== 0) return;
+      if (!event.isTrusted || event.defaultPrevented || event.button !== 0) return;
 
       const rawUrl = findDeeplinkFromEvent(event);
       if (!rawUrl) return;
@@ -137,7 +144,7 @@
       event.preventDefault();
       event.stopPropagation();
 
-      showMiniToast(`Opening DriveCentric lead ${parsed.leadId}...`);
+      showMiniToast(`Opening DriveCentric lead ${parsed.leadId.slice(0, 8)}...`);
 
       try {
         chrome.runtime.sendMessage(
@@ -146,7 +153,7 @@
             leadId: parsed.leadId,
             storeId: parsed.storeId || '',
             url: parsed.raw,
-            source: window.location.href
+            source: window.location.origin || 'web'
           },
           (response) => {
             if (chrome.runtime.lastError) {

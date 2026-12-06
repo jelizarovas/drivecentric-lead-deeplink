@@ -21,13 +21,18 @@ export async function executeDriveCentricRequest(request) {
 
   const target = request.target || {};
   const customerId = capture ? '' : normalizeId(target.customerId);
-  const requiredStoreId = capture ? '' : normalizeId(target.crmStoreId || '');
+  const rawStoreId = typeof target.crmStoreId === 'string' ? target.crmStoreId.trim() : '';
+  const requiredStoreId = rawStoreId ? normalizeId(rawStoreId) : '';
   const modalBehavior = ['auto-close', 'stack', 'block'].includes(request.modalBehavior)
     ? request.modalBehavior
     : 'auto-close';
 
   if (open && !customerId) {
     return { status: 'invalid-request', detail: 'customerId must be a valid UUID' };
+  }
+  // storeId is completely optional when absent/empty, but fail closed if explicitly supplied and malformed.
+  if (open && rawStoreId && !requiredStoreId) {
+    return { status: 'invalid-request', detail: 'crmStoreId must be a valid UUID when provided' };
   }
 
   const pendingKey = '__dcDeeplinkOpenCustomerPendingV1';
@@ -46,7 +51,7 @@ export async function executeDriveCentricRequest(request) {
       return { status: 'unavailable', detail: 'Not on a live DriveCentric origin' };
     }
 
-    if (window[pendingKey]) return { status: 'busy' };
+    if (open && window[pendingKey]) return { status: 'busy' };
     if (typeof window.getAllAngularTestabilities !== 'function') {
       return { status: 'unavailable', detail: 'Angular testabilities unavailable' };
     }
@@ -124,7 +129,12 @@ export async function executeDriveCentricRequest(request) {
           discovered.set(guid, {
             guid,
             name,
-            numericId: typeof obj.id === 'number' ? obj.id : typeof obj.storeId === 'number' ? obj.storeId : null,
+            numericId:
+              typeof obj.id === 'number'
+                ? obj.id
+                : typeof obj.storeId === 'number'
+                  ? obj.storeId
+                  : null,
             isActive: guid === activeStoreId
           });
         }
@@ -142,7 +152,6 @@ export async function executeDriveCentricRequest(request) {
         }
         if (typeof val === 'object') {
           addStoreCandidate(val);
-          // Unwrap RxJS BehaviorSubject / Subject / Signal-like containers
           if (typeof val.getValue === 'function') {
             try {
               scanValue(val.getValue(), depth + 1);
@@ -155,7 +164,6 @@ export async function executeDriveCentricRequest(request) {
         }
       };
 
-      // Inspect the store service's own fields and zero-arg getters/methods
       const storeMethods = new Set();
       let proto = Object.getPrototypeOf(store);
       while (proto && proto !== Object.prototype) {
@@ -184,7 +192,6 @@ export async function executeDriveCentricRequest(request) {
         }
       }
 
-      // Also scan sibling Angular services whose keys/names reference stores
       for (const testability of testabilities) {
         const records = testability?._destroyRef?.records;
         if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
@@ -225,35 +232,55 @@ export async function executeDriveCentricRequest(request) {
         );
       });
 
+    const isLeadCarouselDialog = (dialog) => {
+      const instance = dialog?.ref?.componentInstance?.componentRef?.instance;
+      const selectedId = normalizeId(instance?.selectedPayload?.customerId);
+      const ids = instance?.payload?.customerIds;
+      return Boolean(
+        selectedId &&
+          Array.isArray(ids) &&
+          ids.length > 0 &&
+          ids.length <= 10000 &&
+          ids.every((id) => normalizeId(id)) &&
+          ids.some((id) => normalizeId(id) === selectedId)
+      );
+    };
+
     const readModal = () => {
       const dialogs = opener.dialogService.openDialogs;
       if (!Array.isArray(dialogs) || dialogs.length > 32) return null;
       const carousels = visible('drc-carousel');
       const cards = visible('drc-deal-card');
       const selections = [];
+      const leadDialogs = [];
+      const nonLeadDialogs = [];
 
       for (const dialog of dialogs) {
-        const instance = dialog?.ref?.componentInstance?.componentRef?.instance;
-        const selectedId = normalizeId(instance?.selectedPayload?.customerId);
-        const ids = instance?.payload?.customerIds;
-        if (
-          selectedId &&
-          Array.isArray(ids) &&
-          ids.length > 0 &&
-          ids.length <= 10000 &&
-          ids.every((id) => normalizeId(id)) &&
-          ids.some((id) => normalizeId(id) === selectedId)
-        ) {
-          selections.push({ customerId: selectedId, count: ids.length });
+        if (isLeadCarouselDialog(dialog)) {
+          const instance = dialog.ref.componentInstance.componentRef.instance;
+          const selectedId = normalizeId(instance.selectedPayload.customerId);
+          selections.push({ customerId: selectedId, count: instance.payload.customerIds.length });
+          leadDialogs.push(dialog);
+        } else {
+          nonLeadDialogs.push(dialog);
         }
       }
 
       const topSelection = selections.length > 0 ? selections[selections.length - 1] : null;
       const singleSelection =
-        carousels.length === 1 && cards.length === 1 && selections.length === 1
+        carousels.length >= 1 && cards.length >= 1 && selections.length === 1
           ? selections[0]
           : null;
-      return { dialogs, carousels, cards, selections, topSelection, selection: singleSelection };
+      return {
+        dialogs,
+        leadDialogs,
+        nonLeadDialogs,
+        carousels,
+        cards,
+        selections,
+        topSelection,
+        selection: singleSelection
+      };
     };
 
     let current = readModal();
@@ -281,40 +308,44 @@ export async function executeDriveCentricRequest(request) {
       return { status: 'already-open', customerId, crmStoreId: activeStoreId };
     }
 
-    const hasBlockingOverlay = (state) =>
+    // Acquire per-tab lock BEFORE any async close/wait to prevent concurrent openCarousel races.
+    pending = {};
+    window[pendingKey] = pending;
+
+    const hasBlockingDialog = (state) =>
       Boolean(
         state.dialogs.length ||
           state.carousels.length ||
           state.cards.length ||
-          visible(".cdk-overlay-pane, mat-dialog-container, [role='dialog'], .modal.show").length
+          visible("mat-dialog-container, [role='dialog'], .modal.show").length
       );
 
-    if (hasBlockingOverlay(current)) {
+    if (hasBlockingDialog(current)) {
       if (modalBehavior === 'block') {
         return { status: 'close-current-lead', crmStoreId: activeStoreId };
       }
 
       if (modalBehavior === 'auto-close') {
-        if (typeof opener.dialogService.closeAll === 'function') {
-          opener.dialogService.closeAll();
-        } else {
-          for (const dialog of [...current.dialogs]) {
-            try {
-              dialog?.ref?.close?.();
-            } catch {
-              // ignore individual dialog close errors
-            }
+        // Never dismiss unrelated edit/confirmation dialogs; only auto-close lead carousels.
+        if (current.nonLeadDialogs.length > 0 || current.leadDialogs.length === 0) {
+          return { status: 'close-current-lead', crmStoreId: activeStoreId };
+        }
+
+        for (const dialog of [...current.leadDialogs]) {
+          try {
+            dialog?.ref?.close?.();
+          } catch {
+            // ignore individual dialog close errors
           }
         }
 
-        // Also click any visible modal close button if Angular dialog close didn't dismiss it.
         for (let i = 0; i < 20; i += 1) {
           await new Promise((resolve) => window.setTimeout(resolve, 60));
           current = readModal();
-          if (current && !hasBlockingOverlay(current)) break;
+          if (current && !hasBlockingDialog(current)) break;
         }
 
-        if (!current || hasBlockingOverlay(current)) {
+        if (!current || hasBlockingDialog(current)) {
           return { status: 'close-current-lead', crmStoreId: activeStoreId };
         }
       }
@@ -322,8 +353,6 @@ export async function executeDriveCentricRequest(request) {
     }
 
     const previousDialogCount = current.dialogs.length;
-    pending = {};
-    window[pendingKey] = pending;
     let rejected = false;
 
     const opened = opener.openCarousel({

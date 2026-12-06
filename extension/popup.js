@@ -65,9 +65,11 @@ export function parseLeadInput(raw) {
 
   const parsed = parseDriveCentricUrl(trimmed);
   if (parsed?.leadId) {
+    if (!UUID_RE.test(parsed.leadId)) return null;
+    if (parsed.storeId && !UUID_RE.test(parsed.storeId)) return null;
     return {
-      leadId: parsed.leadId,
-      storeId: parsed.storeId || '',
+      leadId: parsed.leadId.toLowerCase(),
+      storeId: parsed.storeId ? parsed.storeId.toLowerCase() : '',
       url: parsed.raw
     };
   }
@@ -83,11 +85,17 @@ export function parseLeadInput(raw) {
   return null;
 }
 
-function isUsableUrl(value) {
+function isDriveCentricUrl(value) {
   if (!value || typeof value !== 'string') return false;
   try {
     const u = new URL(value.trim());
-    return u.protocol === 'https:' || u.protocol === 'http:';
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'core.drivecentric.io' ||
+      host.endsWith('.drivecentric.io') ||
+      host.endsWith('.drivecentric.com')
+    );
   } catch {
     return false;
   }
@@ -105,7 +113,7 @@ function formatHost(url) {
 function hasValidDestination() {
   if (!currentStatus) return false;
   if (Array.isArray(currentStatus.tabs) && currentStatus.tabs.length > 0) return true;
-  return isUsableUrl(currentStatus.settings?.fallbackUrl);
+  return isDriveCentricUrl(currentStatus.settings?.fallbackUrl);
 }
 
 function setFeedback(message, tone = 'info') {
@@ -115,6 +123,16 @@ function setFeedback(message, tone = 'info') {
   } else {
     delete feedbackBanner.dataset.tone;
   }
+}
+
+function appendKeyValueLine(container, label, codeValue) {
+  const row = document.createElement('div');
+  const strong = document.createElement('strong');
+  strong.textContent = `${label}: `;
+  const code = document.createElement('code');
+  code.textContent = codeValue;
+  row.append(strong, code);
+  container.appendChild(row);
 }
 
 function updateOpenButtonState() {
@@ -179,7 +197,7 @@ function renderDestination(status) {
     destActionBtn.textContent = 'Focus';
     destActionBtn.hidden = false;
     currentDestAction = () => {
-      chrome.runtime.sendMessage({ type: 'DC_FOCUS_TAB', tabId: tab.id });
+      chrome.runtime.sendMessage({ type: 'DC_FOCUS_TAB', tabId: tab.id }).catch(() => {});
     };
     destSingle.hidden = false;
     return;
@@ -194,7 +212,7 @@ function renderDestination(status) {
     multiDestCount.textContent = `${tabs.length} tabs`;
     multiDestSubtitle.textContent = `${target.isInstalledApp ? 'PWA · ' : ''}${formatHost(target.url)}`;
 
-    tabsList.innerHTML = '';
+    tabsList.textContent = '';
     for (const tab of tabs) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -218,7 +236,7 @@ function renderDestination(status) {
 
       btn.append(main, meta);
       btn.addEventListener('click', () => {
-        chrome.runtime.sendMessage({ type: 'DC_FOCUS_TAB', tabId: tab.id });
+        chrome.runtime.sendMessage({ type: 'DC_FOCUS_TAB', tabId: tab.id }).catch(() => {});
       });
       tabsList.appendChild(btn);
     }
@@ -227,7 +245,7 @@ function renderDestination(status) {
     return;
   }
 
-  if (isUsableUrl(fallbackUrl)) {
+  if (isDriveCentricUrl(fallbackUrl)) {
     statusDot.dataset.state = 'fallback';
     statusDot.setAttribute('aria-label', 'No DriveCentric tab open; will open fallback URL');
 
@@ -248,7 +266,7 @@ function renderDestination(status) {
   destIcon.textContent = '!';
   destIcon.dataset.tone = 'error';
   destTitle.textContent = 'No destination available';
-  destSubtitle.textContent = 'Choose a fallback URL in Settings.';
+  destSubtitle.textContent = 'Choose a DriveCentric fallback URL in Settings.';
   destActionBtn.textContent = 'Settings';
   destActionBtn.hidden = false;
   currentDestAction = () => setSettingsOpen(true);
@@ -264,7 +282,7 @@ function renderActivity(logs) {
     activityCount.hidden = true;
   }
 
-  activityList.innerHTML = '';
+  activityList.textContent = '';
   if (items.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-row';
@@ -308,7 +326,12 @@ function renderActivity(logs) {
 async function refreshStatus() {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'DC_GET_STATUS' });
-    if (!res?.ok) return;
+    if (!res?.ok) {
+      statusDot.dataset.state = 'error';
+      statusDot.setAttribute('aria-label', 'Could not read extension state');
+      setFeedback(res?.error || 'Could not read extension state.', 'error');
+      return;
+    }
 
     currentStatus = res;
     currentExtensionId = res.extensionId || chrome.runtime.id || '';
@@ -366,7 +389,9 @@ async function handleOpenSubmit(event) {
           ? 'Close the open modal in DriveCentric or switch Modal Mode to Auto-close in Settings.'
           : reason === 'wrong-store'
             ? 'Active DriveCentric store does not match the Store GUID. Update Store GUID in Settings.'
-            : `${reason} Your lead ID was kept so you can retry.`;
+            : reason === 'sign-in-required'
+              ? 'Sign in to DriveCentric in the opened tab, then retry. Your lead ID was kept so you can retry.'
+              : `${res?.error || reason} Your lead ID was kept so you can retry.`;
       setFeedback(recovery, 'error');
     }
   } catch (err) {
@@ -424,7 +449,7 @@ pasteBtn.addEventListener('click', async () => {
     updateOpenButtonState();
     leadIdInput.focus();
   } catch {
-    setFeedback('Clipboard access blocked. Paste directly into the Lead ID field (Ctrl+V).', 'warn');
+    setFeedback('Clipboard access blocked. Paste directly into the Lead ID field (Cmd+V / Ctrl+V).', 'warn');
     leadIdInput.focus();
   }
 });
@@ -433,64 +458,94 @@ openForm.addEventListener('submit', handleOpenSubmit);
 
 inspectLeadBtn.addEventListener('click', async () => {
   toolsOutput.textContent = 'Inspecting active DriveCentric tab...';
-  const res = await chrome.runtime.sendMessage({ type: 'DC_GET_CURRENT_TARGET' });
-  if (!res?.ok) {
-    toolsOutput.textContent = res?.error || 'Inspection failed.';
-    return;
-  }
-  const r = res.result;
-  if (r?.status === 'ready' && r.target) {
-    toolsOutput.innerHTML =
-      `<div><strong>customerId:</strong> <code>${r.target.customerId}</code></div>` +
-      `<div><strong>crmStoreId:</strong> <code>${r.target.crmStoreId}</code></div>`;
-  } else {
-    toolsOutput.textContent = `Status: ${r?.status || 'no-current-lead'}${r?.crmStoreId ? ` · store ${r.crmStoreId}` : ''}`;
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'DC_GET_CURRENT_TARGET' });
+    if (!res?.ok) {
+      toolsOutput.textContent = res?.error || 'Inspection failed.';
+      return;
+    }
+    const r = res.result;
+    if (r?.status === 'ready' && r.target) {
+      toolsOutput.textContent = '';
+      appendKeyValueLine(toolsOutput, 'customerId', String(r.target.customerId || ''));
+      appendKeyValueLine(toolsOutput, 'crmStoreId', String(r.target.crmStoreId || ''));
+    } else {
+      toolsOutput.textContent = `Status: ${r?.status || 'no-current-lead'}${r?.crmStoreId ? ` · store ${r.crmStoreId}` : ''}`;
+    }
+  } catch (err) {
+    toolsOutput.textContent = err?.message || 'Inspection failed.';
   }
 });
 
 listStoresBtn.addEventListener('click', async () => {
   toolsOutput.textContent = 'Reading DriveCentric stores...';
-  const res = await chrome.runtime.sendMessage({ type: 'DC_LIST_STORES' });
-  if (!res?.ok) {
-    toolsOutput.textContent = res?.error || 'Could not read stores.';
-    return;
-  }
-  const r = res.result;
-  if (r?.status !== 'ready') {
-    toolsOutput.textContent = `Status: ${r?.status || 'unavailable'}${r?.detail ? ` (${r.detail})` : ''}`;
-    return;
-  }
-  const stores = r.stores || [];
-  if (stores.length === 0) {
-    toolsOutput.innerHTML = `<div><strong>Active Store GUID:</strong> <code>${r.activeStoreId}</code></div>`;
-    return;
-  }
-  const rows = stores
-    .map(
-      (s) =>
-        `<div>${s.isActive ? '● ' : ''}<strong>${s.name}</strong><br/><code>${s.guid}</code></div>`
-    )
-    .join('');
-  toolsOutput.innerHTML =
-    `<div class="tools-output-head"><strong>${stores.length} store(s)</strong>` +
-    `<button id="copy-stores-json" type="button" class="row-action-btn" style="min-block-size:28px;padding:0 8px;font-size:11px">Copy JSON</button></div>${rows}`;
-  document.getElementById('copy-stores-json')?.addEventListener('click', async () => {
-    await navigator.clipboard.writeText(JSON.stringify(stores, null, 2));
-    const btn = document.getElementById('copy-stores-json');
-    if (btn) {
-      btn.textContent = 'Copied';
-      setTimeout(() => {
-        btn.textContent = 'Copy JSON';
-      }, 1800);
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'DC_LIST_STORES' });
+    if (!res?.ok) {
+      toolsOutput.textContent = res?.error || 'Could not read stores.';
+      return;
     }
-  });
+    const r = res.result;
+    if (r?.status !== 'ready') {
+      toolsOutput.textContent = `Status: ${r?.status || 'unavailable'}${r?.detail ? ` (${r.detail})` : ''}`;
+      return;
+    }
+    const stores = Array.isArray(r.stores) ? r.stores : [];
+    toolsOutput.textContent = '';
+
+    if (stores.length === 0) {
+      appendKeyValueLine(toolsOutput, 'Active Store GUID', String(r.activeStoreId || ''));
+      return;
+    }
+
+    const head = document.createElement('div');
+    head.className = 'tools-output-head';
+    const heading = document.createElement('strong');
+    heading.textContent = `${stores.length} store(s)`;
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'row-action-btn';
+    copyBtn.style.minBlockSize = '28px';
+    copyBtn.style.padding = '0 8px';
+    copyBtn.style.fontSize = '11px';
+    copyBtn.textContent = 'Copy JSON';
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(stores, null, 2));
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy JSON';
+        }, 1800);
+      } catch {
+        copyBtn.textContent = 'Copy failed';
+      }
+    });
+    head.append(heading, copyBtn);
+    toolsOutput.appendChild(head);
+
+    for (const s of stores) {
+      const row = document.createElement('div');
+      row.style.marginTop = '4px';
+      const title = document.createElement('strong');
+      title.textContent = `${s.isActive ? '● ' : ''}${String(s.name || 'Store')}`;
+      const br = document.createElement('br');
+      const code = document.createElement('code');
+      code.textContent = String(s.guid || '');
+      row.append(title, br, code);
+      toolsOutput.appendChild(row);
+    }
+  } catch (err) {
+    toolsOutput.textContent = err?.message || 'Could not read stores.';
+  }
 });
 
 copyLauncherBtn.addEventListener('click', async () => {
   const id = currentExtensionId || chrome.runtime?.id || 'EXTENSION_ID';
   const parsed = parseLeadInput(leadIdInput.value);
   const sampleLead = parsed?.leadId || '11111111-1111-4111-8111-111111111111';
-  const sample = `chrome-extension://${id}/launcher.html?leadId=${encodeURIComponent(sampleLead)}`;
+  const effectiveStore = parsed?.storeId || currentStatus?.settings?.crmStoreId || '';
+  const storeParam = effectiveStore ? `&storeId=${encodeURIComponent(effectiveStore)}` : '';
+  const sample = `chrome-extension://${id}/launcher.html?leadId=${encodeURIComponent(sampleLead)}${storeParam}`;
   try {
     await navigator.clipboard.writeText(sample);
     copyLauncherLabel.textContent = 'Launcher URL copied';
@@ -499,29 +554,36 @@ copyLauncherBtn.addEventListener('click', async () => {
       copyLauncherLabel.textContent = 'Copy launcher URL';
     }, 1800);
   } catch {
-    toolsOutput.innerHTML = `<div>Launcher URL: <code>${sample}</code></div>`;
+    toolsOutput.textContent = '';
+    appendKeyValueLine(toolsOutput, 'Launcher URL', sample);
   }
 });
 
 settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const res = await chrome.runtime.sendMessage({
-    type: 'DC_SAVE_SETTINGS',
-    settings: {
-      fallbackUrl: fallbackUrlEl.value.trim(),
-      crmStoreId: storeIdEl.value.trim(),
-      modalBehavior: modalBehaviorEl.value || 'auto-close'
+  settingsFeedback.textContent = '';
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'DC_SAVE_SETTINGS',
+      settings: {
+        fallbackUrl: fallbackUrlEl.value.trim(),
+        crmStoreId: storeIdEl.value.trim(),
+        modalBehavior: modalBehaviorEl.value || 'auto-close'
+      }
+    });
+    if (res?.ok) {
+      saveSettingsLabel.textContent = 'Saved';
+      clearTimeout(saveResetTimer);
+      saveResetTimer = setTimeout(() => {
+        saveSettingsLabel.textContent = 'Save settings';
+      }, 1800);
+      await refreshStatus();
+    } else {
+      settingsFeedback.textContent = res?.error || 'Could not save settings.';
+      settingsFeedback.dataset.tone = 'error';
     }
-  });
-  if (res?.ok) {
-    saveSettingsLabel.textContent = 'Saved';
-    clearTimeout(saveResetTimer);
-    saveResetTimer = setTimeout(() => {
-      saveSettingsLabel.textContent = 'Save settings';
-    }, 1800);
-    await refreshStatus();
-  } else {
-    settingsFeedback.textContent = res?.error || 'Could not save settings.';
+  } catch (err) {
+    settingsFeedback.textContent = err?.message || 'Could not save settings.';
     settingsFeedback.dataset.tone = 'error';
   }
 });
@@ -533,7 +595,7 @@ try {
     versionLabel.textContent = `v${manifest.version}`;
   }
 } catch {
-  // ignore in mocked preview
+  // ignore outside extension context
 }
 
 refreshStatus();
