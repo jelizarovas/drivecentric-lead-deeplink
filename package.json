@@ -1,0 +1,10 @@
+{
+  "name": "drivecentric-lead-deeplink",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Chrome extension that adds drivecentric:// deeplinks to open DriveCentric lead modals in your active CRM tab or installed PWA window.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/popup.test.mjs"
+  }
+}

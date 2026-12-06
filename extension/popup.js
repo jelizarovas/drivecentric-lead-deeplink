@@ -1,0 +1,539 @@
+import { parseDriveCentricUrl } from './shared/deeplink-parser.js';
+
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+const statusDot = document.getElementById('status-dot');
+const versionLabel = document.getElementById('version-label');
+const settingsToggle = document.getElementById('settings-toggle');
+const settingsBackBtn = document.getElementById('settings-back-btn');
+const mainView = document.getElementById('main-view');
+const settingsView = document.getElementById('settings-view');
+
+const openForm = document.getElementById('open-form');
+const leadIdInput = document.getElementById('lead-id-input');
+const pasteBtn = document.getElementById('paste-btn');
+const openBtn = document.getElementById('open-btn');
+const feedbackBanner = document.getElementById('feedback-banner');
+
+const destSingle = document.getElementById('destination-single');
+const destIcon = document.getElementById('dest-icon');
+const destTitle = document.getElementById('dest-title');
+const destTag = document.getElementById('dest-tag');
+const destSubtitle = document.getElementById('dest-subtitle');
+const destActionBtn = document.getElementById('dest-action-btn');
+
+const destMulti = document.getElementById('destination-multi');
+const tabsDisclosureBtn = document.getElementById('tabs-disclosure-btn');
+const tabsDisclosurePanel = document.getElementById('tabs-disclosure-panel');
+const multiDestTitle = document.getElementById('multi-dest-title');
+const multiDestCount = document.getElementById('multi-dest-count');
+const multiDestSubtitle = document.getElementById('multi-dest-subtitle');
+const tabsList = document.getElementById('tabs-list');
+
+const toolsDisclosureBtn = document.getElementById('tools-disclosure-btn');
+const toolsDisclosurePanel = document.getElementById('tools-disclosure-panel');
+const inspectLeadBtn = document.getElementById('inspect-lead-btn');
+const listStoresBtn = document.getElementById('list-stores-btn');
+const copyLauncherBtn = document.getElementById('copy-launcher-btn');
+const copyLauncherLabel = document.getElementById('copy-launcher-label');
+const toolsOutput = document.getElementById('tools-output');
+
+const activityDisclosureBtn = document.getElementById('activity-disclosure-btn');
+const activityDisclosurePanel = document.getElementById('activity-disclosure-panel');
+const activityCount = document.getElementById('activity-count');
+const activityList = document.getElementById('activity-list');
+
+const settingsForm = document.getElementById('settings-form');
+const modalBehaviorEl = document.getElementById('modal-behavior');
+const fallbackUrlEl = document.getElementById('fallback-url');
+const storeIdEl = document.getElementById('store-id');
+const saveSettingsLabel = document.getElementById('save-settings-label');
+const settingsFeedback = document.getElementById('settings-feedback');
+
+let currentExtensionId = '';
+let currentStatus = null;
+let isSubmitting = false;
+let inputVersion = 0;
+let copyResetTimer = null;
+let saveResetTimer = null;
+let currentDestAction = null;
+
+export function parseLeadInput(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const parsed = parseDriveCentricUrl(trimmed);
+  if (parsed?.leadId) {
+    return {
+      leadId: parsed.leadId,
+      storeId: parsed.storeId || '',
+      url: parsed.raw
+    };
+  }
+
+  if (UUID_RE.test(trimmed)) {
+    return {
+      leadId: trimmed.toLowerCase(),
+      storeId: '',
+      url: `drivecentric://lead/${trimmed.toLowerCase()}`
+    };
+  }
+
+  return null;
+}
+
+function isUsableUrl(value) {
+  if (!value || typeof value !== 'string') return false;
+  try {
+    const u = new URL(value.trim());
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function formatHost(url) {
+  try {
+    const u = new URL(url);
+    return u.host + (u.pathname !== '/' ? u.pathname : '');
+  } catch {
+    return url || '';
+  }
+}
+
+function hasValidDestination() {
+  if (!currentStatus) return false;
+  if (Array.isArray(currentStatus.tabs) && currentStatus.tabs.length > 0) return true;
+  return isUsableUrl(currentStatus.settings?.fallbackUrl);
+}
+
+function setFeedback(message, tone = 'info') {
+  feedbackBanner.textContent = message || '';
+  if (message) {
+    feedbackBanner.dataset.tone = tone;
+  } else {
+    delete feedbackBanner.dataset.tone;
+  }
+}
+
+function updateOpenButtonState() {
+  const parsed = parseLeadInput(leadIdInput.value);
+  openBtn.disabled = isSubmitting || !parsed || !hasValidDestination();
+}
+
+function setDisclosure(button, panel, open) {
+  button.setAttribute('aria-expanded', open ? 'true' : 'false');
+  panel.classList.toggle('is-open', open);
+  panel.inert = !open;
+}
+
+function bindDisclosure(button, panel) {
+  button.addEventListener('click', () => {
+    const isOpen = button.getAttribute('aria-expanded') === 'true';
+    setDisclosure(button, panel, !isOpen);
+  });
+}
+
+function setSettingsOpen(open, restoreFocus = false) {
+  settingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  mainView.hidden = open;
+  settingsView.hidden = !open;
+  settingsFeedback.textContent = '';
+
+  if (open) {
+    modalBehaviorEl.focus();
+  } else if (restoreFocus) {
+    settingsToggle.focus();
+  }
+}
+
+function renderDestination(status) {
+  const tabs = status?.tabs || [];
+  const fallbackUrl = status?.settings?.fallbackUrl || '';
+
+  destSingle.hidden = true;
+  destMulti.hidden = true;
+  destTag.hidden = true;
+  destActionBtn.hidden = true;
+  currentDestAction = null;
+
+  if (tabs.length === 1) {
+    const tab = tabs[0];
+    statusDot.dataset.state = 'connected';
+    statusDot.setAttribute(
+      'aria-label',
+      tab.isInstalledApp ? 'DriveCentric app window detected' : 'DriveCentric tab detected'
+    );
+
+    destIcon.textContent = '✓';
+    destIcon.dataset.tone = 'connected';
+    destTitle.textContent = tab.title || 'DriveCentric';
+    destSubtitle.textContent = formatHost(tab.url);
+
+    if (tab.isInstalledApp) {
+      destTag.textContent = 'PWA';
+      destTag.hidden = false;
+    }
+
+    destActionBtn.textContent = 'Focus';
+    destActionBtn.hidden = false;
+    currentDestAction = () => {
+      chrome.runtime.sendMessage({ type: 'DC_FOCUS_TAB', tabId: tab.id });
+    };
+    destSingle.hidden = false;
+    return;
+  }
+
+  if (tabs.length > 1) {
+    const target = tabs.find((t) => t.isTarget) || tabs[0];
+    statusDot.dataset.state = 'connected';
+    statusDot.setAttribute('aria-label', `${tabs.length} DriveCentric tabs detected`);
+
+    multiDestTitle.textContent = target.title || 'DriveCentric';
+    multiDestCount.textContent = `${tabs.length} tabs`;
+    multiDestSubtitle.textContent = `${target.isInstalledApp ? 'PWA · ' : ''}${formatHost(target.url)}`;
+
+    tabsList.innerHTML = '';
+    for (const tab of tabs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sub-row';
+      btn.title = tab.url;
+
+      const main = document.createElement('span');
+      main.className = 'sub-row-main';
+      const title = document.createElement('span');
+      title.className = 'sub-row-title';
+      title.textContent = tab.title || formatHost(tab.url);
+      main.appendChild(title);
+
+      const meta = document.createElement('span');
+      meta.className = 'sub-row-meta';
+      const labels = [];
+      if (tab.isInstalledApp) labels.push('PWA');
+      if (tab.isTarget) labels.push('Target');
+      else if (tab.active) labels.push('Active');
+      meta.textContent = labels.join(' · ') || 'Open';
+
+      btn.append(main, meta);
+      btn.addEventListener('click', () => {
+        chrome.runtime.sendMessage({ type: 'DC_FOCUS_TAB', tabId: tab.id });
+      });
+      tabsList.appendChild(btn);
+    }
+
+    destMulti.hidden = false;
+    return;
+  }
+
+  if (isUsableUrl(fallbackUrl)) {
+    statusDot.dataset.state = 'fallback';
+    statusDot.setAttribute('aria-label', 'No DriveCentric tab open; will open fallback URL');
+
+    destIcon.textContent = '↗';
+    destIcon.dataset.tone = 'warn';
+    destTitle.textContent = 'Opens in a new tab';
+    destSubtitle.textContent = formatHost(fallbackUrl);
+    destActionBtn.textContent = 'Settings';
+    destActionBtn.hidden = false;
+    currentDestAction = () => setSettingsOpen(true);
+    destSingle.hidden = false;
+    return;
+  }
+
+  statusDot.dataset.state = 'blocked';
+  statusDot.setAttribute('aria-label', 'No DriveCentric tab or fallback URL configured');
+
+  destIcon.textContent = '!';
+  destIcon.dataset.tone = 'error';
+  destTitle.textContent = 'No destination available';
+  destSubtitle.textContent = 'Choose a fallback URL in Settings.';
+  destActionBtn.textContent = 'Settings';
+  destActionBtn.hidden = false;
+  currentDestAction = () => setSettingsOpen(true);
+  destSingle.hidden = false;
+}
+
+function renderActivity(logs) {
+  const items = Array.isArray(logs) ? logs.slice(0, 8) : [];
+  if (items.length > 0) {
+    activityCount.textContent = String(items.length);
+    activityCount.hidden = false;
+  } else {
+    activityCount.hidden = true;
+  }
+
+  activityList.innerHTML = '';
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-row';
+    empty.textContent = 'No leads opened yet.';
+    activityList.appendChild(empty);
+    return;
+  }
+
+  for (const log of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sub-row';
+    btn.title = `Fill ${log.leadId}`;
+
+    const main = document.createElement('span');
+    main.className = 'sub-row-main';
+    const title = document.createElement('span');
+    title.className = 'sub-row-title mono';
+    title.textContent = log.leadId;
+    main.appendChild(title);
+
+    const meta = document.createElement('span');
+    meta.className = 'sub-row-meta';
+    const time = log.timestamp
+      ? new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : '';
+    meta.textContent = `${log.bridgeStatus || log.action || 'opened'}${time ? ` · ${time}` : ''}`;
+
+    btn.append(main, meta);
+    btn.addEventListener('click', () => {
+      inputVersion += 1;
+      leadIdInput.value = log.leadId;
+      setFeedback('');
+      updateOpenButtonState();
+      leadIdInput.focus();
+    });
+    activityList.appendChild(btn);
+  }
+}
+
+async function refreshStatus() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'DC_GET_STATUS' });
+    if (!res?.ok) return;
+
+    currentStatus = res;
+    currentExtensionId = res.extensionId || chrome.runtime.id || '';
+
+    const { settings, recentLogs } = res;
+    fallbackUrlEl.value = settings?.fallbackUrl || '';
+    storeIdEl.value = settings?.crmStoreId || '';
+    modalBehaviorEl.value = settings?.modalBehavior || 'auto-close';
+
+    renderDestination(res);
+    renderActivity(recentLogs);
+    updateOpenButtonState();
+  } catch {
+    statusDot.dataset.state = 'error';
+    statusDot.setAttribute('aria-label', 'Could not reach extension background');
+    setFeedback('Could not read extension state. Reload the extension and try again.', 'error');
+  }
+}
+
+async function handleOpenSubmit(event) {
+  event.preventDefault();
+  if (isSubmitting) return;
+
+  const parsed = parseLeadInput(leadIdInput.value);
+  if (!parsed || !hasValidDestination()) return;
+
+  isSubmitting = true;
+  updateOpenButtonState();
+  const submittedVersion = inputVersion;
+  setFeedback('Opening lead in DriveCentric...', 'info');
+
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'DC_HANDLE_DEEPLINK',
+      leadId: parsed.leadId,
+      storeId: parsed.storeId,
+      url: parsed.url,
+      source: 'popup'
+    });
+
+    if (res?.ok) {
+      const label =
+        res.status === 'already-open'
+          ? 'Lead is already open in DriveCentric.'
+          : 'Opened lead in DriveCentric.';
+      setFeedback(label, 'success');
+      if (inputVersion === submittedVersion) {
+        leadIdInput.value = '';
+      }
+      await refreshStatus();
+    } else {
+      const reason = res?.status || res?.error || 'Could not open lead.';
+      const recovery =
+        reason === 'close-current-lead'
+          ? 'Close the open modal in DriveCentric or switch Modal Mode to Auto-close in Settings.'
+          : reason === 'wrong-store'
+            ? 'Active DriveCentric store does not match the Store GUID. Update Store GUID in Settings.'
+            : `${reason} Your lead ID was kept so you can retry.`;
+      setFeedback(recovery, 'error');
+    }
+  } catch (err) {
+    setFeedback(`${err?.message || 'Failed to open lead.'} Your lead ID was kept so you can retry.`, 'error');
+  } finally {
+    isSubmitting = false;
+    updateOpenButtonState();
+  }
+}
+
+// Event bindings
+bindDisclosure(tabsDisclosureBtn, tabsDisclosurePanel);
+bindDisclosure(toolsDisclosureBtn, toolsDisclosurePanel);
+bindDisclosure(activityDisclosureBtn, activityDisclosurePanel);
+
+destActionBtn.addEventListener('click', () => {
+  if (typeof currentDestAction === 'function') currentDestAction();
+});
+
+settingsToggle.addEventListener('click', () => {
+  const isOpen = settingsToggle.getAttribute('aria-expanded') === 'true';
+  setSettingsOpen(!isOpen, true);
+});
+
+settingsBackBtn.addEventListener('click', () => setSettingsOpen(false, true));
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !settingsView.hidden) {
+    event.preventDefault();
+    setSettingsOpen(false, true);
+  }
+});
+
+leadIdInput.addEventListener('input', () => {
+  inputVersion += 1;
+  if (feedbackBanner.dataset.tone === 'error') {
+    setFeedback('');
+  }
+  updateOpenButtonState();
+});
+
+pasteBtn.addEventListener('click', async () => {
+  const versionAtClick = inputVersion;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (inputVersion !== versionAtClick) return;
+    const trimmed = (text || '').trim();
+    if (!trimmed) {
+      setFeedback('Clipboard is empty.', 'warn');
+      return;
+    }
+    inputVersion += 1;
+    leadIdInput.value = trimmed;
+    setFeedback('');
+    updateOpenButtonState();
+    leadIdInput.focus();
+  } catch {
+    setFeedback('Clipboard access blocked. Paste directly into the Lead ID field (Ctrl+V).', 'warn');
+    leadIdInput.focus();
+  }
+});
+
+openForm.addEventListener('submit', handleOpenSubmit);
+
+inspectLeadBtn.addEventListener('click', async () => {
+  toolsOutput.textContent = 'Inspecting active DriveCentric tab...';
+  const res = await chrome.runtime.sendMessage({ type: 'DC_GET_CURRENT_TARGET' });
+  if (!res?.ok) {
+    toolsOutput.textContent = res?.error || 'Inspection failed.';
+    return;
+  }
+  const r = res.result;
+  if (r?.status === 'ready' && r.target) {
+    toolsOutput.innerHTML =
+      `<div><strong>customerId:</strong> <code>${r.target.customerId}</code></div>` +
+      `<div><strong>crmStoreId:</strong> <code>${r.target.crmStoreId}</code></div>`;
+  } else {
+    toolsOutput.textContent = `Status: ${r?.status || 'no-current-lead'}${r?.crmStoreId ? ` · store ${r.crmStoreId}` : ''}`;
+  }
+});
+
+listStoresBtn.addEventListener('click', async () => {
+  toolsOutput.textContent = 'Reading DriveCentric stores...';
+  const res = await chrome.runtime.sendMessage({ type: 'DC_LIST_STORES' });
+  if (!res?.ok) {
+    toolsOutput.textContent = res?.error || 'Could not read stores.';
+    return;
+  }
+  const r = res.result;
+  if (r?.status !== 'ready') {
+    toolsOutput.textContent = `Status: ${r?.status || 'unavailable'}${r?.detail ? ` (${r.detail})` : ''}`;
+    return;
+  }
+  const stores = r.stores || [];
+  if (stores.length === 0) {
+    toolsOutput.innerHTML = `<div><strong>Active Store GUID:</strong> <code>${r.activeStoreId}</code></div>`;
+    return;
+  }
+  const rows = stores
+    .map(
+      (s) =>
+        `<div>${s.isActive ? '● ' : ''}<strong>${s.name}</strong><br/><code>${s.guid}</code></div>`
+    )
+    .join('');
+  toolsOutput.innerHTML =
+    `<div class="tools-output-head"><strong>${stores.length} store(s)</strong>` +
+    `<button id="copy-stores-json" type="button" class="row-action-btn" style="min-block-size:28px;padding:0 8px;font-size:11px">Copy JSON</button></div>${rows}`;
+  document.getElementById('copy-stores-json')?.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(JSON.stringify(stores, null, 2));
+    const btn = document.getElementById('copy-stores-json');
+    if (btn) {
+      btn.textContent = 'Copied';
+      setTimeout(() => {
+        btn.textContent = 'Copy JSON';
+      }, 1800);
+    }
+  });
+});
+
+copyLauncherBtn.addEventListener('click', async () => {
+  const id = currentExtensionId || chrome.runtime?.id || 'EXTENSION_ID';
+  const parsed = parseLeadInput(leadIdInput.value);
+  const sampleLead = parsed?.leadId || '11111111-1111-4111-8111-111111111111';
+  const sample = `chrome-extension://${id}/launcher.html?leadId=${encodeURIComponent(sampleLead)}`;
+  try {
+    await navigator.clipboard.writeText(sample);
+    copyLauncherLabel.textContent = 'Launcher URL copied';
+    clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      copyLauncherLabel.textContent = 'Copy launcher URL';
+    }, 1800);
+  } catch {
+    toolsOutput.innerHTML = `<div>Launcher URL: <code>${sample}</code></div>`;
+  }
+});
+
+settingsForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const res = await chrome.runtime.sendMessage({
+    type: 'DC_SAVE_SETTINGS',
+    settings: {
+      fallbackUrl: fallbackUrlEl.value.trim(),
+      crmStoreId: storeIdEl.value.trim(),
+      modalBehavior: modalBehaviorEl.value || 'auto-close'
+    }
+  });
+  if (res?.ok) {
+    saveSettingsLabel.textContent = 'Saved';
+    clearTimeout(saveResetTimer);
+    saveResetTimer = setTimeout(() => {
+      saveSettingsLabel.textContent = 'Save settings';
+    }, 1800);
+    await refreshStatus();
+  } else {
+    settingsFeedback.textContent = res?.error || 'Could not save settings.';
+    settingsFeedback.dataset.tone = 'error';
+  }
+});
+
+// Initialize version from manifest when available
+try {
+  const manifest = chrome.runtime?.getManifest?.();
+  if (manifest?.version) {
+    versionLabel.textContent = `v${manifest.version}`;
+  }
+} catch {
+  // ignore in mocked preview
+}
+
+refreshStatus();

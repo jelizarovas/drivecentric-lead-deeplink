@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DriveCentric Lead Deeplinks</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-shell">
+      <header class="header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="false">
+            <span class="brand-glyph" aria-hidden="true">DC</span>
+            <span
+              id="status-dot"
+              class="status-dot"
+              data-state="checking"
+              role="img"
+              aria-label="Checking DriveCentric tabs"
+            ></span>
+          </div>
+          <div class="brand-text">
+            <h1 class="brand-title">Lead Deeplinks</h1>
+            <p id="version-label" class="brand-version">v0.1</p>
+          </div>
+        </div>
+        <button
+          id="settings-toggle"
+          class="icon-btn"
+          type="button"
+          aria-label="Settings"
+          aria-expanded="false"
+          aria-controls="settings-view"
+          title="Settings"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </header>
+
+      <main id="main-view" class="main-view">
+        <form id="open-form" class="entry-block" novalidate>
+          <label class="field-label" for="lead-id-input">Lead ID</label>
+          <div class="joined-entry">
+            <input
+              id="lead-id-input"
+              class="joined-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="UUID or drivecentric://lead/..."
+              aria-describedby="feedback-banner"
+            />
+            <button
+              id="paste-btn"
+              class="paste-btn"
+              type="button"
+              aria-label="Paste lead ID from clipboard"
+              title="Paste"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="8" y="2" width="8" height="4" rx="1"></rect>
+                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+              </svg>
+            </button>
+            <button id="open-btn" class="primary-btn" type="submit" disabled>
+              <span class="btn-label">Open lead</span>
+            </button>
+          </div>
+        </form>
+
+        <div id="feedback-banner" class="feedback-row" role="status" aria-live="polite"></div>
+
+        <!-- Destination section -->
+        <section class="destination-block" aria-label="Destination">
+          <div id="destination-single" class="dest-row" hidden>
+            <div class="dest-main">
+              <span id="dest-icon" class="dest-icon" aria-hidden="true">✓</span>
+              <div class="dest-copy">
+                <div class="dest-title-line">
+                  <span id="dest-title" class="dest-title">DriveCentric</span>
+                  <span id="dest-tag" class="meta-tag" hidden>PWA</span>
+                </div>
+                <div id="dest-subtitle" class="dest-subtitle"></div>
+              </div>
+            </div>
+            <button id="dest-action-btn" class="row-action-btn" type="button" hidden>Focus</button>
+          </div>
+
+          <div id="destination-multi" hidden>
+            <button
+              id="tabs-disclosure-btn"
+              class="disclosure-trigger"
+              type="button"
+              aria-expanded="false"
+              aria-controls="tabs-disclosure-panel"
+            >
+              <div class="dest-main">
+                <span class="dest-icon" aria-hidden="true">✓</span>
+                <div class="dest-copy">
+                  <div class="dest-title-line">
+                    <span id="multi-dest-title" class="dest-title">DriveCentric</span>
+                    <span id="multi-dest-count" class="meta-tag">2 tabs</span>
+                  </div>
+                  <div id="multi-dest-subtitle" class="dest-subtitle"></div>
+                </div>
+              </div>
+              <svg class="chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+            <div id="tabs-disclosure-panel" class="disclosure-panel" inert>
+              <div class="disclosure-inner">
+                <div id="tabs-list" class="sub-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="divider" role="separator"></div>
+
+        <!-- Secondary disclosures -->
+        <section class="secondary-block">
+          <button
+            id="tools-disclosure-btn"
+            class="disclosure-trigger compact"
+            type="button"
+            aria-expanded="false"
+            aria-controls="tools-disclosure-panel"
+          >
+            <span class="row-title">Tools</span>
+            <svg class="chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div id="tools-disclosure-panel" class="disclosure-panel" inert>
+            <div class="disclosure-inner">
+              <div class="tool-actions">
+                <button id="inspect-lead-btn" class="action-row" type="button">
+                  <span>Inspect open lead</span>
+                  <span class="row-hint">Verify UUID &amp; store</span>
+                </button>
+                <button id="list-stores-btn" class="action-row" type="button">
+                  <span>Read DriveCentric stores</span>
+                  <span class="row-hint">From active session</span>
+                </button>
+                <button id="copy-launcher-btn" class="action-row" type="button">
+                  <span id="copy-launcher-label">Copy launcher URL</span>
+                  <span class="row-hint">For native apps</span>
+                </button>
+              </div>
+              <div id="tools-output" class="tools-output" role="status" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <button
+            id="activity-disclosure-btn"
+            class="disclosure-trigger compact"
+            type="button"
+            aria-expanded="false"
+            aria-controls="activity-disclosure-panel"
+          >
+            <span class="row-title-wrap">
+              <span class="row-title">Recent activity</span>
+              <span id="activity-count" class="meta-tag" hidden>0</span>
+            </span>
+            <svg class="chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div id="activity-disclosure-panel" class="disclosure-panel" inert>
+            <div class="disclosure-inner">
+              <div id="activity-list" class="sub-list activity-scroll"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Settings View (opened from Header Settings icon, closed via Escape or Back) -->
+      <section id="settings-view" class="settings-view" aria-label="Settings" hidden>
+        <div class="settings-header">
+          <button id="settings-back-btn" class="action-row back-row" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+            <span>Back</span>
+          </button>
+        </div>
+
+        <form id="settings-form" class="settings-form">
+          <div class="settings-field">
+            <label class="field-label" for="modal-behavior">When another lead modal is open</label>
+            <select id="modal-behavior" class="standalone-input">
+              <option value="auto-close">Auto-close previous lead</option>
+              <option value="stack">Stack new lead on top</option>
+              <option value="block">Require manual close first</option>
+            </select>
+          </div>
+
+          <div class="settings-field">
+            <label class="field-label" for="fallback-url">Fallback URL (when no tab is open)</label>
+            <input
+              id="fallback-url"
+              class="standalone-input"
+              type="url"
+              placeholder="https://core.drivecentric.io/"
+            />
+          </div>
+
+          <div class="settings-field">
+            <label class="field-label" for="store-id">Store GUID guard (optional)</label>
+            <input
+              id="store-id"
+              class="standalone-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Blank = any signed-in store"
+            />
+          </div>
+
+          <div class="settings-actions">
+            <button id="save-settings-btn" class="primary-btn full-width" type="submit">
+              <span id="save-settings-label" class="btn-label">Save settings</span>
+            </button>
+          </div>
+        </form>
+        <div id="settings-feedback" class="feedback-row" role="status" aria-live="polite"></div>
+      </section>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
