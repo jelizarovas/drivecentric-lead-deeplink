@@ -8,9 +8,9 @@ Unofficial and unaffiliated with DriveCentric.
 
 ## Why this exists
 
-DriveCentric has no per-lead URLs. Every lead opens in an Angular modal inside the signed-in SPA, so external tools (appointment boards, reporting apps, call logs) cannot link directly to a lead with a normal URL.
+DriveCentric has no per-lead URLs, no native deeplink support, and no deeplink feature requests on its Feedback/Roadmap board. Every lead opens inside an Angular modal within the signed-in SPA, so a Chrome extension invoking DriveCentric's modal opener is currently the only way for external tools (appointment boards, reporting apps, call logs) to jump straight to a lead.
 
-This extension bridges that gap using only DriveCentric's opaque Customer UUID. External apps never need to store or display customer PII.
+Links carry only DriveCentric's opaque Customer UUID, so external apps never need to store or display customer PII.
 
 > **Maintenance note:** Opening a lead relies on DriveCentric's internal Angular dialog service (`openCarousel` and `dialogService.openV2`). A DriveCentric frontend update can break these hooks. If leads stop opening after a DriveCentric release, inspect and patch [`extension/shared/drivecentric-main-opener.js`](extension/shared/drivecentric-main-opener.js).
 
