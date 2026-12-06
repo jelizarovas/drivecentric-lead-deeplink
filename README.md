@@ -8,7 +8,7 @@ Unofficial and unaffiliated with DriveCentric.
 
 ## Why this exists
 
-DriveCentric has no per-lead URLs, no native deeplink support, and no deeplink feature requests on its Feedback/Roadmap board. Every lead opens inside an Angular modal within the signed-in SPA, so a Chrome extension invoking DriveCentric's modal opener is currently the only way for external tools (appointment boards, reporting apps, call logs) to jump straight to a lead.
+DriveCentric has no per-lead URLs, no native deeplink support, and [no deeplink feature requests](https://drivecentric.canny.io/feature-requests?search=deeplink) on its Feedback/Roadmap board. Every lead opens inside an Angular modal within the signed-in SPA, so a Chrome extension invoking DriveCentric's modal opener is currently the only way for external tools (appointment boards, reporting apps, call logs) to jump straight to a lead.
 
 Links carry only DriveCentric's opaque Customer UUID, so external apps never need to store or display customer PII.
 
