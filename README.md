@@ -40,7 +40,7 @@ DriveCentric opens leads inside an Angular modal rather than navigating to a sta
 
 ### Option 1: Download Pre-Packaged Zip (Recommended)
 
-1. Download [releases/drivecentric-lead-deeplink-v0.1.zip](releases/drivecentric-lead-deeplink-v0.1.zip) (or from the [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases) page) and unzip it.
+1. Download [releases/drivecentric-lead-deeplink-v0.1.1.zip](releases/drivecentric-lead-deeplink-v0.1.1.zip) (or from the [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases) page) and unzip it.
 2. Open `chrome://extensions` in Chrome.
 3. Enable **Developer mode** (top-right).
 4. Click **Load unpacked** and select the unzipped folder.
