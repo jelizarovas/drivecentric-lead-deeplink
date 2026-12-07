@@ -33,7 +33,7 @@ flowchart LR
 
 ### Pre-packaged zip
 
-1. Download [`releases/drivecentric-lead-deeplink-v0.1.2.zip`](releases/drivecentric-lead-deeplink-v0.1.2.zip) (or from [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases)) and unzip it.
+1. Download [`releases/drivecentric-lead-deeplink-v0.1.3.zip`](releases/drivecentric-lead-deeplink-v0.1.3.zip) (or from [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases)) and unzip it.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and select the unzipped folder.
 
@@ -107,7 +107,7 @@ Pass a second argument if the extension lives in a non-default Chrome profile (f
 To read both values from a live session:
 
 1. Open any lead modal or Smart List in DriveCentric.
-2. Click **Export Lead IDs** (next to `⋮` in the Smart List header) to scroll through the current list and export all PII-free `customerId`, per-row `storeGuid`, and `drivecentric://` links as CSV + clipboard.
+2. Click **Export Lead IDs** (next to `⋮` in the Smart List header) to fetch all filtered leads via DriveCentric's native Angular `getData` service (no scrolling, scales to 30k+ leads) and download a CSV with per-row `storeGuid` and `drivecentric://` links. Click **`▾`** beside it to open the **Export Columns** modal to toggle, drag-reorder, and lock out PII fields (saved automatically).
 3. Or open the extension popup, expand **Tools**, and use **Export visible lead IDs**, **Inspect open lead**, or **Read DriveCentric stores**.
 
 ## Popup behavior

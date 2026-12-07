@@ -114,6 +114,150 @@ export async function executeDriveCentricRequest(request) {
     if (listVisibleLeads || collectAllLeads) {
       const rows = new Map();
 
+      const includePii = Boolean(request?.includePii);
+
+      const pickString = (...candidates) => {
+        for (const c of candidates) {
+          if (typeof c === 'string' && c.trim()) return c.trim();
+          if (typeof c === 'number' && Number.isFinite(c)) return String(c);
+        }
+        return '';
+      };
+
+      const extractLeadRecord = (val) => {
+        if (!val || typeof val !== 'object') return null;
+        const id = normalizeId(val.customerId);
+        if (!id) return null;
+        const dealId =
+          normalizeId(val.dealId) ||
+          normalizeId(val.leadId) ||
+          (typeof val.id === 'string' && uuid.test(val.id.trim()) ? val.id.trim().toLowerCase() : '');
+        const rowStoreGuid =
+          normalizeId(val.storeGuid) ||
+          normalizeId(val.storeId) ||
+          normalizeId(val.dealStoreGuid) ||
+          normalizeId(val.crmStoreId) ||
+          normalizeId(val.store?.storeGuid) ||
+          normalizeId(val.store?.guid) ||
+          normalizeId(val.store?.id) ||
+          '';
+        const stage = pickString(val.currentStageName, val.stageName, val.stage);
+        const source = pickString(val.sourceDescription, val.sourceName, val.source);
+        const created = pickString(val.dealDateCreated, val.dateCreated, val.createdDate);
+        const vehicle = pickString(
+          val.vehicleYearMakeModelTrim,
+          val.vehicleDescription,
+          [val.vehicleYear, val.vehicleMake, val.vehicleModel, val.vehicleTrim].filter(Boolean).join(' ')
+        );
+        const stockNumber = pickString(val.vehicleStockNumber, val.stockNumber);
+        const salesRep = pickString(
+          val.dealSales1Profile?.fullName,
+          val.dealSales1Profile?.name,
+          [val.dealSales1Profile?.firstName, val.dealSales1Profile?.lastName].filter(Boolean).join(' '),
+          val.dealSales1Name,
+          val.salesRepName
+        );
+        const phoneCount = pickString(val.phoneStatus?.count, val.phoneStatus?.total, val.phoneCount, val.phoneStatus);
+        const textCount = pickString(val.textStatus?.count, val.textStatus?.total, val.textCount, val.textStatus);
+        const videoCount = pickString(val.videoStatus?.count, val.videoStatus?.total, val.videoCount, val.videoStatus);
+        const lastAttempt = pickString(
+          val.latestAttempt?.date,
+          val.latestAttempt?.attemptDate,
+          val.latestAttempt?.description,
+          val.latestAttempt
+        );
+
+        const record = {
+          rowKey: dealId || `${id}|${created}|${stage}|${source}`,
+          customerId: id,
+          storeGuid: rowStoreGuid || activeStoreId,
+          stage,
+          source,
+          created,
+          vehicle,
+          stockNumber,
+          salesRep,
+          phoneCount,
+          textCount,
+          videoCount,
+          lastAttempt
+        };
+
+        if (includePii) {
+          record.customerName = pickString(
+            val.customerMiniProfile?.fullName,
+            val.customerMiniProfile?.name,
+            [val.customerMiniProfile?.firstName, val.customerMiniProfile?.lastName].filter(Boolean).join(' '),
+            val.customerName,
+            [val.firstName, val.lastName].filter(Boolean).join(' ')
+          );
+          record.customerPhone = pickString(
+            val.customerMiniProfile?.mobilePhone,
+            val.customerMiniProfile?.phone,
+            val.customerPhone,
+            val.phone
+          );
+          record.customerEmail = pickString(
+            val.customerMiniProfile?.email,
+            val.customerEmail,
+            val.email
+          );
+          record.customerCity = pickString(
+            val.customerCity,
+            val.customerMiniProfile?.city,
+            val.city
+          );
+          record.customerAddress = pickString(
+            val.customerAddress,
+            val.customerMiniProfile?.address,
+            val.address
+          );
+        }
+
+        return record;
+      };
+
+      const addLeadItem = (val) => {
+        const rec = extractLeadRecord(val);
+        if (rec && !rows.has(rec.rowKey)) {
+          const { rowKey, ...clean } = rec;
+          rows.set(rowKey, clean);
+          return true;
+        }
+        return false;
+      };
+
+      const firstObservableValue = (obs, timeoutMs = 15000) =>
+        new Promise((resolve, reject) => {
+          if (!obs || typeof obs.subscribe !== 'function') {
+            resolve(null);
+            return;
+          }
+          let settled = false;
+          let sub;
+          const timer = window.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            if (sub && typeof sub.unsubscribe === 'function') sub.unsubscribe();
+            reject(new Error('Timed out waiting for DriveCentric data'));
+          }, timeoutMs);
+          const done = (fn, arg) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            if (sub && typeof sub.unsubscribe === 'function') sub.unsubscribe();
+            fn(arg);
+          };
+          sub = obs.subscribe({
+            next: (val) => done(resolve, val),
+            error: (err) => done(reject, err),
+            complete: () => done(resolve, null)
+          });
+          if (settled && sub && typeof sub.unsubscribe === 'function') {
+            sub.unsubscribe();
+          }
+        });
+
       const harvestCurrentLeads = () => {
         const seen = new WeakSet();
         const walk = (val, depth = 0) => {
@@ -124,28 +268,8 @@ export async function executeDriveCentricRequest(request) {
             for (const item of val) walk(item, depth + 1);
             return;
           }
-          const id = normalizeId(val.customerId);
-          if (id) {
-            if (!rows.has(id)) {
-              const rowStoreGuid =
-                normalizeId(val.storeGuid) ||
-                normalizeId(val.storeId) ||
-                normalizeId(val.dealStoreGuid) ||
-                normalizeId(val.crmStoreId) ||
-                normalizeId(val.store?.storeGuid) ||
-                normalizeId(val.store?.guid) ||
-                normalizeId(val.store?.id) ||
-                '';
-              rows.set(id, {
-                customerId: id,
-                storeGuid: rowStoreGuid || activeStoreId,
-                stage: typeof val.currentStageName === 'string' ? val.currentStageName.trim() : '',
-                source: typeof val.sourceDescription === 'string' ? val.sourceDescription.trim() : '',
-                created: typeof val.dealDateCreated === 'string' ? val.dealDateCreated.trim() : ''
-              });
-            }
-            return;
-          }
+          if (addLeadItem(val)) return;
+          if (normalizeId(val.customerId)) return;
           const keys = Object.keys(val).slice(0, 60);
           for (const k of keys) {
             if (!/^(lead|row|item|data|list|record|pipeline|smart|table|source|value|_value)/i.test(k)) {
@@ -176,75 +300,139 @@ export async function executeDriveCentricRequest(request) {
         for (const el of candidates) {
           if (el.children.length > 0) continue;
           const text = (el.textContent || '').trim();
-          const m = text.match(/^(\d{1,5})\s+Leads?$/i);
+          const m = text.match(/^(\d{1,6})\s+(Leads?|Appointments?)$/i);
           if (m) return Number(m[1]);
         }
         return 0;
       };
 
-      const findScrollContainer = () => {
-        const direct = document.querySelector('cdk-virtual-scroll-viewport');
-        if (direct && direct.scrollHeight > direct.clientHeight) return direct;
+      const collectViaAngularSmartListService = async () => {
+        let leadsDataSvc = null;
+        let apptsDataSvc = null;
 
-        let best = null;
-        let bestScore = 0;
-        const all = document.querySelectorAll('div, section, main, tbody');
-        for (const el of all) {
-          if (el.clientHeight < 180 || el.scrollHeight <= el.clientHeight + 20) continue;
-          const style = window.getComputedStyle(el);
-          if (!/(auto|scroll|overlay)/.test(style.overflowY)) continue;
-          const hasRows = el.querySelector('tr, [role="row"], [class*="row"]');
-          if (!hasRows) continue;
-          const score = el.clientHeight * (el.scrollHeight - el.clientHeight);
-          if (score > bestScore) {
-            bestScore = score;
-            best = el;
-          }
-        }
-        return best || document.scrollingElement || document.documentElement;
-      };
-
-      harvestCurrentLeads();
-
-      if (collectAllLeads) {
-        const targetTotal = detectTargetTotal();
-        const scroller = findScrollContainer();
-        if (scroller && (!targetTotal || rows.size < targetTotal)) {
-          const originalTop = scroller.scrollTop;
-          let stagnantSteps = 0;
-
-          for (let step = 0; step < 60; step += 1) {
-            const beforeCount = rows.size;
-            const beforeTop = scroller.scrollTop;
-            const stepPx = Math.max(300, Math.floor(scroller.clientHeight * 0.85));
-            scroller.scrollTop = Math.min(scroller.scrollHeight, beforeTop + stepPx);
-            scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
-
-            await new Promise((resolve) => window.setTimeout(resolve, 380));
-            harvestCurrentLeads();
-
-            const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
-            if (targetTotal && rows.size >= targetTotal) break;
-
-            if (rows.size === beforeCount && (scroller.scrollTop === beforeTop || atBottom)) {
-              stagnantSteps += 1;
-              if (stagnantSteps >= 4) break;
-            } else {
-              stagnantSteps = 0;
+        for (const testability of testabilities) {
+          const records = testability?._destroyRef?.records;
+          if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
+          for (const record of records.values()) {
+            const svc = record?.value;
+            if (!svc || typeof svc !== 'object' || typeof svc.getData !== 'function') continue;
+            if (
+              typeof svc.smartListService?.getSmartListDetails === 'function' &&
+              svc.currentSmartListService &&
+              svc.store
+            ) {
+              leadsDataSvc = svc;
+            } else if (typeof svc.appointmentsService?.getAppointments === 'function') {
+              apptsDataSvc = svc;
             }
           }
-
-          scroller.scrollTop = originalTop;
         }
 
+        const isApptsView = /appointment/i.test(location.pathname);
+        const activeSvc = isApptsView && apptsDataSvc ? apptsDataSvc : leadsDataSvc || apptsDataSvc;
+        if (!activeSvc) return null;
+
+        const targetTotal =
+          Number(activeSvc.currentSmartListService?.smartListItemsCount) ||
+          detectTargetTotal() ||
+          0;
+
+        const originalPageSize = activeSvc.pageSize;
+        const originalPageNumber = activeSvc.pageNumber;
+        const originalSort = activeSvc.sort;
+
+        // Fetch in large batches (500/page, up to 100 pages = 50,000 leads) using DriveCentric's signed-in HttpClient.
+        const batchSize = 500;
+        const maxPages = 100;
+
+        try {
+          if (typeof originalPageSize === 'number') {
+            activeSvc.pageSize = batchSize;
+          }
+
+          let emptyOrDuplicateStreak = 0;
+          const startPage = originalPageNumber === 0 ? 0 : 1;
+
+          for (let i = 0; i < maxPages; i += 1) {
+            const page = startPage + i;
+            let res;
+            if (activeSvc === apptsDataSvc && typeof activeSvc.dateBetween$?.getValue === 'function') {
+              const range = activeSvc.dateBetween$.getValue();
+              res = await firstObservableValue(activeSvc.getData(page, originalSort, undefined, range));
+            } else {
+              res = await firstObservableValue(activeSvc.getData(page, originalSort));
+            }
+
+            const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+            if (items.length === 0) {
+              // If 1-based page 1 returned empty on first attempt, retry 0-based page 0 once.
+              if (i === 0 && startPage === 1) {
+                const res0 = await firstObservableValue(activeSvc.getData(0, originalSort));
+                const items0 = Array.isArray(res0?.items) ? res0.items : [];
+                items0.forEach(addLeadItem);
+              }
+              break;
+            }
+
+            let added = 0;
+            for (const item of items) {
+              if (addLeadItem(item)) added += 1;
+            }
+
+            if (targetTotal && rows.size >= targetTotal) break;
+            if (items.length < Math.min(batchSize, 25)) break;
+
+            if (added === 0) {
+              emptyOrDuplicateStreak += 1;
+              if (emptyOrDuplicateStreak >= 2) break;
+            } else {
+              emptyOrDuplicateStreak = 0;
+            }
+
+            await new Promise((resolve) => window.setTimeout(resolve, 40));
+          }
+
+          return {
+            status: 'ready',
+            method: 'angular-service',
+            activeStoreId,
+            targetTotal,
+            leads: Array.from(rows.values())
+          };
+        } catch {
+          return null;
+        } finally {
+          if (typeof originalPageSize === 'number') {
+            activeSvc.pageSize = originalPageSize;
+          }
+          if (originalPageNumber !== undefined) {
+            activeSvc.pageNumber = originalPageNumber;
+          }
+          if (originalSort !== undefined) {
+            activeSvc.sort = originalSort;
+          }
+        }
+      };
+
+      if (collectAllLeads) {
+        // 1. Prefer DriveCentric's native Angular Smart List service (zero scrolling, scales to 30k+ leads).
+        const serviceResult = await collectViaAngularSmartListService();
+        if (serviceResult && serviceResult.leads.length > 0) {
+          return serviceResult;
+        }
+
+        // 2. Fallback: harvest currently loaded Angular memory.
+        harvestCurrentLeads();
         return {
           status: 'ready',
+          method: 'memory-snapshot',
           activeStoreId,
-          targetTotal,
+          targetTotal: detectTargetTotal(),
           leads: Array.from(rows.values())
         };
       }
 
+      harvestCurrentLeads();
       return {
         status: 'ready',
         activeStoreId,
