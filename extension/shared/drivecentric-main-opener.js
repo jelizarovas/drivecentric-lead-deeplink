@@ -15,7 +15,9 @@ export async function executeDriveCentricRequest(request) {
   const open = request?.action === 'open-target';
   const listStores = request?.action === 'list-stores';
   const getStoreIdOnly = request?.action === 'get-store-id';
-  if (!capture && !open && !listStores && !getStoreIdOnly) {
+  const listVisibleLeads = request?.action === 'list-visible-leads';
+  const collectAllLeads = request?.action === 'collect-all-leads';
+  if (!capture && !open && !listStores && !getStoreIdOnly && !listVisibleLeads && !collectAllLeads) {
     return { status: 'invalid-request' };
   }
 
@@ -107,6 +109,147 @@ export async function executeDriveCentricRequest(request) {
 
     if (getStoreIdOnly) {
       return { status: 'ready', activeStoreId };
+    }
+
+    if (listVisibleLeads || collectAllLeads) {
+      const rows = new Map();
+
+      const harvestCurrentLeads = () => {
+        const seen = new WeakSet();
+        const walk = (val, depth = 0) => {
+          if (!val || typeof val !== 'object' || depth > 4 || seen.has(val)) return;
+          seen.add(val);
+          if (Array.isArray(val)) {
+            if (val.length > 5000) return;
+            for (const item of val) walk(item, depth + 1);
+            return;
+          }
+          const id = normalizeId(val.customerId);
+          if (id) {
+            if (!rows.has(id)) {
+              const rowStoreGuid =
+                normalizeId(val.storeGuid) ||
+                normalizeId(val.storeId) ||
+                normalizeId(val.dealStoreGuid) ||
+                normalizeId(val.crmStoreId) ||
+                normalizeId(val.store?.storeGuid) ||
+                normalizeId(val.store?.guid) ||
+                normalizeId(val.store?.id) ||
+                '';
+              rows.set(id, {
+                customerId: id,
+                storeGuid: rowStoreGuid || activeStoreId,
+                stage: typeof val.currentStageName === 'string' ? val.currentStageName.trim() : '',
+                source: typeof val.sourceDescription === 'string' ? val.sourceDescription.trim() : '',
+                created: typeof val.dealDateCreated === 'string' ? val.dealDateCreated.trim() : ''
+              });
+            }
+            return;
+          }
+          const keys = Object.keys(val).slice(0, 60);
+          for (const k of keys) {
+            if (!/^(lead|row|item|data|list|record|pipeline|smart|table|source|value|_value)/i.test(k)) {
+              continue;
+            }
+            try {
+              walk(val[k], depth + 1);
+            } catch {
+              // ignore inaccessible getters
+            }
+          }
+        };
+
+        document.querySelectorAll('table, [role="grid"], tr, [role="row"], [class*="row"]').forEach((el) => {
+          if (el.__ngContext__) walk(el.__ngContext__, 0);
+        });
+        for (const testability of testabilities) {
+          const records = testability?._destroyRef?.records;
+          if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
+          for (const record of records.values()) {
+            walk(record?.value, 0);
+          }
+        }
+      };
+
+      const detectTargetTotal = () => {
+        const candidates = document.querySelectorAll('h1, h2, h3, h4, span, div');
+        for (const el of candidates) {
+          if (el.children.length > 0) continue;
+          const text = (el.textContent || '').trim();
+          const m = text.match(/^(\d{1,5})\s+Leads?$/i);
+          if (m) return Number(m[1]);
+        }
+        return 0;
+      };
+
+      const findScrollContainer = () => {
+        const direct = document.querySelector('cdk-virtual-scroll-viewport');
+        if (direct && direct.scrollHeight > direct.clientHeight) return direct;
+
+        let best = null;
+        let bestScore = 0;
+        const all = document.querySelectorAll('div, section, main, tbody');
+        for (const el of all) {
+          if (el.clientHeight < 180 || el.scrollHeight <= el.clientHeight + 20) continue;
+          const style = window.getComputedStyle(el);
+          if (!/(auto|scroll|overlay)/.test(style.overflowY)) continue;
+          const hasRows = el.querySelector('tr, [role="row"], [class*="row"]');
+          if (!hasRows) continue;
+          const score = el.clientHeight * (el.scrollHeight - el.clientHeight);
+          if (score > bestScore) {
+            bestScore = score;
+            best = el;
+          }
+        }
+        return best || document.scrollingElement || document.documentElement;
+      };
+
+      harvestCurrentLeads();
+
+      if (collectAllLeads) {
+        const targetTotal = detectTargetTotal();
+        const scroller = findScrollContainer();
+        if (scroller && (!targetTotal || rows.size < targetTotal)) {
+          const originalTop = scroller.scrollTop;
+          let stagnantSteps = 0;
+
+          for (let step = 0; step < 60; step += 1) {
+            const beforeCount = rows.size;
+            const beforeTop = scroller.scrollTop;
+            const stepPx = Math.max(300, Math.floor(scroller.clientHeight * 0.85));
+            scroller.scrollTop = Math.min(scroller.scrollHeight, beforeTop + stepPx);
+            scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+
+            await new Promise((resolve) => window.setTimeout(resolve, 380));
+            harvestCurrentLeads();
+
+            const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
+            if (targetTotal && rows.size >= targetTotal) break;
+
+            if (rows.size === beforeCount && (scroller.scrollTop === beforeTop || atBottom)) {
+              stagnantSteps += 1;
+              if (stagnantSteps >= 4) break;
+            } else {
+              stagnantSteps = 0;
+            }
+          }
+
+          scroller.scrollTop = originalTop;
+        }
+
+        return {
+          status: 'ready',
+          activeStoreId,
+          targetTotal,
+          leads: Array.from(rows.values())
+        };
+      }
+
+      return {
+        status: 'ready',
+        activeStoreId,
+        leads: Array.from(rows.values())
+      };
     }
 
     if (listStores) {

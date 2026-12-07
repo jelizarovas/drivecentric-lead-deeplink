@@ -32,6 +32,7 @@ const tabsList = document.getElementById('tabs-list');
 
 const toolsDisclosureBtn = document.getElementById('tools-disclosure-btn');
 const toolsDisclosurePanel = document.getElementById('tools-disclosure-panel');
+const exportLeadsBtn = document.getElementById('export-leads-btn');
 const inspectLeadBtn = document.getElementById('inspect-lead-btn');
 const listStoresBtn = document.getElementById('list-stores-btn');
 const copyLauncherBtn = document.getElementById('copy-launcher-btn');
@@ -455,6 +456,136 @@ pasteBtn.addEventListener('click', async () => {
 });
 
 openForm.addEventListener('submit', handleOpenSubmit);
+
+function csvEscape(value) {
+  const str = String(value ?? '');
+  return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+function makeMiniActionButton(label, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'row-action-btn';
+  btn.style.minBlockSize = '28px';
+  btn.style.padding = '0 8px';
+  btn.style.fontSize = '11px';
+  btn.textContent = label;
+  btn.addEventListener('click', () => onClick(btn));
+  return btn;
+}
+
+exportLeadsBtn.addEventListener('click', async () => {
+  toolsOutput.textContent = 'Reading visible lead IDs from active DriveCentric tab...';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'DC_LIST_VISIBLE_LEADS' });
+    if (!res?.ok) {
+      toolsOutput.textContent = res?.error || 'Could not read visible leads.';
+      return;
+    }
+    const r = res.result;
+    if (r?.status !== 'ready') {
+      toolsOutput.textContent = `Status: ${r?.status || 'unavailable'}${r?.detail ? ` (${r.detail})` : ''}`;
+      return;
+    }
+
+    const leads = Array.isArray(r.leads) ? r.leads : [];
+    toolsOutput.textContent = '';
+
+    if (leads.length === 0) {
+      toolsOutput.textContent = 'No leads found in the current view. Open a Leads or Smart List view first.';
+      return;
+    }
+
+    const fallbackStoreGuid = r.activeStoreId || currentStatus?.settings?.crmStoreId || '';
+    const enriched = leads.map((l) => {
+      const storeGuid = l.storeGuid || fallbackStoreGuid;
+      const storeParam = storeGuid ? `?storeId=${encodeURIComponent(storeGuid)}` : '';
+      return {
+        ...l,
+        storeGuid,
+        deeplink: `drivecentric://lead/${l.customerId}${storeParam}`
+      };
+    });
+
+    const head = document.createElement('div');
+    head.className = 'tools-output-head';
+    const countEl = document.createElement('strong');
+    countEl.textContent = `${enriched.length} lead ID${enriched.length === 1 ? '' : 's'} found`;
+    head.appendChild(countEl);
+    toolsOutput.appendChild(head);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.gap = '4px';
+    actions.style.marginBottom = '6px';
+
+    actions.append(
+      makeMiniActionButton('Copy IDs', async (btn) => {
+        try {
+          await navigator.clipboard.writeText(enriched.map((l) => l.customerId).join('\n'));
+          btn.textContent = 'Copied';
+          setTimeout(() => {
+            btn.textContent = 'Copy IDs';
+          }, 1800);
+        } catch {
+          btn.textContent = 'Copy failed';
+        }
+      }),
+      makeMiniActionButton('Copy links', async (btn) => {
+        try {
+          await navigator.clipboard.writeText(enriched.map((l) => l.deeplink).join('\n'));
+          btn.textContent = 'Copied';
+          setTimeout(() => {
+            btn.textContent = 'Copy links';
+          }, 1800);
+        } catch {
+          btn.textContent = 'Copy failed';
+        }
+      }),
+      makeMiniActionButton('Download CSV', (btn) => {
+        const header = 'customerId,storeGuid,deeplink,stage,source,created';
+        const lines = enriched.map((l) =>
+          [l.customerId, l.storeGuid, l.deeplink, l.stage, l.source, l.created].map(csvEscape).join(',')
+        );
+        const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `drivecentric-lead-ids-${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        btn.textContent = 'Downloaded';
+        setTimeout(() => {
+          btn.textContent = 'Download CSV';
+        }, 1800);
+      })
+    );
+    toolsOutput.appendChild(actions);
+
+    const preview = document.createElement('div');
+    preview.style.fontSize = '11px';
+    const sample = enriched.slice(0, 3);
+    for (const item of sample) {
+      const line = document.createElement('div');
+      const code = document.createElement('code');
+      code.textContent = item.customerId;
+      line.appendChild(code);
+      if (item.stage) {
+        line.appendChild(document.createTextNode(` · ${item.stage}`));
+      }
+      preview.appendChild(line);
+    }
+    if (enriched.length > 3) {
+      const more = document.createElement('div');
+      more.textContent = `+ ${enriched.length - 3} more`;
+      preview.appendChild(more);
+    }
+    toolsOutput.appendChild(preview);
+  } catch (err) {
+    toolsOutput.textContent = err?.message || 'Could not read visible leads.';
+  }
+});
 
 inspectLeadBtn.addEventListener('click', async () => {
   toolsOutput.textContent = 'Inspecting active DriveCentric tab...';

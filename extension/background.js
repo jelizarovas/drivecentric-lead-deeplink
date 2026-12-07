@@ -424,6 +424,32 @@ async function handleListStores() {
   };
 }
 
+async function handleListVisibleLeads(explicitTabId = null, collectAll = false) {
+  let tabId = explicitTabId;
+  if (!Number.isInteger(tabId)) {
+    const { targetTab } = await findBestDriveCentricTab();
+    if (!targetTab) {
+      return { ok: false, error: 'No open DriveCentric tab or PWA window found.' };
+    }
+    tabId = targetTab.id;
+  }
+
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [0] },
+    world: 'MAIN',
+    func: executeDriveCentricRequest,
+    args: [{ action: collectAll ? 'collect-all-leads' : 'list-visible-leads' }]
+  });
+
+  const settings = await getSettings();
+  return {
+    ok: true,
+    tabId,
+    crmStoreId: settings.crmStoreId || '',
+    result: results?.[0]?.result || { status: 'failed' }
+  };
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   try {
     const tabs = await chrome.tabs.query({});
@@ -464,6 +490,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'DC_LIST_STORES') {
     handleListStores()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === 'DC_LIST_VISIBLE_LEADS') {
+    handleListVisibleLeads(null, Boolean(message.collectAll))
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === 'DC_EXPORT_ALL_PAGE_LEADS') {
+    handleListVisibleLeads(sender?.tab?.id ?? null, true)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
