@@ -424,7 +424,12 @@ async function handleListStores() {
   };
 }
 
-async function handleListVisibleLeads(explicitTabId = null, collectAll = false, includePii = false) {
+async function handleListVisibleLeads(
+  explicitTabId = null,
+  collectAll = false,
+  includePii = false,
+  fields = null
+) {
   let tabId = explicitTabId;
   if (!Number.isInteger(tabId)) {
     const { targetTab } = await findBestDriveCentricTab();
@@ -438,7 +443,13 @@ async function handleListVisibleLeads(explicitTabId = null, collectAll = false, 
     target: { tabId, frameIds: [0] },
     world: 'MAIN',
     func: executeDriveCentricRequest,
-    args: [{ action: collectAll ? 'collect-all-leads' : 'list-visible-leads', includePii: Boolean(includePii) }]
+    args: [
+      {
+        action: collectAll ? 'collect-all-leads' : 'list-visible-leads',
+        includePii: Boolean(includePii),
+        fields: Array.isArray(fields) ? fields : null
+      }
+    ]
   });
 
   const settings = await getSettings();
@@ -503,7 +514,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DC_EXPORT_ALL_PAGE_LEADS') {
-    handleListVisibleLeads(sender?.tab?.id ?? null, true, Boolean(message.includePii))
+    handleListVisibleLeads(
+      sender?.tab?.id ?? null,
+      true,
+      Boolean(message.includePii),
+      Array.isArray(message.fields) ? message.fields : null
+    )
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

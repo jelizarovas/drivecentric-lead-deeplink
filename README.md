@@ -33,7 +33,7 @@ flowchart LR
 
 ### Pre-packaged zip
 
-1. Download [`releases/drivecentric-lead-deeplink-v0.1.3.zip`](releases/drivecentric-lead-deeplink-v0.1.3.zip) (or from [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases)) and unzip it.
+1. Download [`releases/drivecentric-lead-deeplink-v0.1.4.zip`](releases/drivecentric-lead-deeplink-v0.1.4.zip) (or from [GitHub Releases](https://github.com/jelizarovas/drivecentric-lead-deeplink/releases)) and unzip it.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and select the unzipped folder.
 

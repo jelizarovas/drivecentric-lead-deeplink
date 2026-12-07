@@ -115,103 +115,108 @@ export async function executeDriveCentricRequest(request) {
       const rows = new Map();
 
       const includePii = Boolean(request?.includePii);
+      const requestedFields = Array.isArray(request?.fields)
+        ? request.fields.filter((f) => typeof f === 'string' && f.trim())
+        : null;
 
-      const pickString = (...candidates) => {
-        for (const c of candidates) {
-          if (typeof c === 'string' && c.trim()) return c.trim();
-          if (typeof c === 'number' && Number.isFinite(c)) return String(c);
+      const PII_KEYS = new Set([
+        'customerFullName',
+        'customerMiniProfile',
+        'nickName',
+        'customerDOB',
+        'customerEmail',
+        'customerPhone',
+        'customerCellPhone',
+        'customerHomePhone',
+        'customerWorkPhone',
+        'customerStreetAddress1',
+        'customerStreetAddress2',
+        'customerCity',
+        'customerState',
+        'customerZip',
+        'coBuyerProfile',
+        'primaryBuyerProfile',
+        'dmsBuyerMiniProfile',
+        'dmsCoBuyerMiniProfile',
+        'serviceCustomerMiniProfile',
+        'appointmentNotes',
+        'lastNote',
+        'latestDealLogMessage',
+        'serviceLeadNotes',
+        'roNotes',
+        'toNote'
+      ]);
+
+      const formatCellValue = (val) => {
+        if (val === null || val === undefined) return '';
+        if (typeof val === 'string') return val.trim();
+        if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+        if (Array.isArray(val)) {
+          return val.map(formatCellValue).filter(Boolean).join('; ');
+        }
+        if (typeof val === 'object') {
+          const fullName =
+            (typeof val.fullName === 'string' && val.fullName.trim()) ||
+            (typeof val.name === 'string' && val.name.trim()) ||
+            [val.firstName, val.lastName].filter((s) => typeof s === 'string' && s.trim()).join(' ').trim();
+          if (fullName) return fullName;
+          for (const k of ['count', 'total', 'label', 'displayName', 'description', 'date', 'attemptDate', 'value', 'id']) {
+            if (val[k] !== null && val[k] !== undefined && typeof val[k] !== 'object') {
+              return String(val[k]).trim();
+            }
+          }
+          return '';
         }
         return '';
       };
+
+      const DEFAULT_EXPORT_KEYS = [
+        'customerId',
+        'storeId',
+        'storeName',
+        'currentStageName',
+        'sourceDescription',
+        'dealDateCreated'
+      ];
 
       const extractLeadRecord = (val) => {
         if (!val || typeof val !== 'object') return null;
         const id = normalizeId(val.customerId);
         if (!id) return null;
+
         const dealId =
+          normalizeId(val.dealGuid) ||
           normalizeId(val.dealId) ||
-          normalizeId(val.leadId) ||
-          (typeof val.id === 'string' && uuid.test(val.id.trim()) ? val.id.trim().toLowerCase() : '');
-        const rowStoreGuid =
-          normalizeId(val.storeGuid) ||
-          normalizeId(val.storeId) ||
-          normalizeId(val.dealStoreGuid) ||
-          normalizeId(val.crmStoreId) ||
-          normalizeId(val.store?.storeGuid) ||
-          normalizeId(val.store?.guid) ||
-          normalizeId(val.store?.id) ||
-          '';
-        const stage = pickString(val.currentStageName, val.stageName, val.stage);
-        const source = pickString(val.sourceDescription, val.sourceName, val.source);
-        const created = pickString(val.dealDateCreated, val.dateCreated, val.createdDate);
-        const vehicle = pickString(
-          val.vehicleYearMakeModelTrim,
-          val.vehicleDescription,
-          [val.vehicleYear, val.vehicleMake, val.vehicleModel, val.vehicleTrim].filter(Boolean).join(' ')
-        );
-        const stockNumber = pickString(val.vehicleStockNumber, val.stockNumber);
-        const salesRep = pickString(
-          val.dealSales1Profile?.fullName,
-          val.dealSales1Profile?.name,
-          [val.dealSales1Profile?.firstName, val.dealSales1Profile?.lastName].filter(Boolean).join(' '),
-          val.dealSales1Name,
-          val.salesRepName
-        );
-        const phoneCount = pickString(val.phoneStatus?.count, val.phoneStatus?.total, val.phoneCount, val.phoneStatus);
-        const textCount = pickString(val.textStatus?.count, val.textStatus?.total, val.textCount, val.textStatus);
-        const videoCount = pickString(val.videoStatus?.count, val.videoStatus?.total, val.videoCount, val.videoStatus);
-        const lastAttempt = pickString(
-          val.latestAttempt?.date,
-          val.latestAttempt?.attemptDate,
-          val.latestAttempt?.description,
-          val.latestAttempt
-        );
+          (typeof val.dealId === 'number' ? String(val.dealId) : '') ||
+          normalizeId(val.appointmentGuid);
+        const rowStoreGuid = normalizeId(val.storeId) || normalizeId(val.storeGuid) || activeStoreId;
+        const stage = formatCellValue(val.currentStageName);
+        const source = formatCellValue(val.sourceDescription);
+        const created = formatCellValue(val.dealDateCreated);
 
         const record = {
           rowKey: dealId || `${id}|${created}|${stage}|${source}`,
           customerId: id,
-          storeGuid: rowStoreGuid || activeStoreId,
+          storeGuid: rowStoreGuid,
+          storeId: rowStoreGuid,
           stage,
           source,
-          created,
-          vehicle,
-          stockNumber,
-          salesRep,
-          phoneCount,
-          textCount,
-          videoCount,
-          lastAttempt
+          created
         };
 
-        if (includePii) {
-          record.customerName = pickString(
-            val.customerMiniProfile?.fullName,
-            val.customerMiniProfile?.name,
-            [val.customerMiniProfile?.firstName, val.customerMiniProfile?.lastName].filter(Boolean).join(' '),
-            val.customerName,
-            [val.firstName, val.lastName].filter(Boolean).join(' ')
-          );
-          record.customerPhone = pickString(
-            val.customerMiniProfile?.mobilePhone,
-            val.customerMiniProfile?.phone,
-            val.customerPhone,
-            val.phone
-          );
-          record.customerEmail = pickString(
-            val.customerMiniProfile?.email,
-            val.customerEmail,
-            val.email
-          );
-          record.customerCity = pickString(
-            val.customerCity,
-            val.customerMiniProfile?.city,
-            val.city
-          );
-          record.customerAddress = pickString(
-            val.customerAddress,
-            val.customerMiniProfile?.address,
-            val.address
-          );
+        const keysToExtract = requestedFields && requestedFields.length > 0 ? requestedFields : DEFAULT_EXPORT_KEYS;
+        for (const key of keysToExtract) {
+          if (key === 'deeplink' || key === 'customerId' || key === 'storeGuid') continue;
+          if (!includePii && PII_KEYS.has(key)) continue;
+          if (key === 'storeId') {
+            record.storeId = rowStoreGuid;
+            continue;
+          }
+          if (Object.hasOwn(val, key)) {
+            record[key] = formatCellValue(val[key]);
+          } else {
+            record[key] = '';
+          }
         }
 
         return record;
