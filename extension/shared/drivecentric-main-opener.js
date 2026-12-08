@@ -17,7 +17,16 @@ export async function executeDriveCentricRequest(request) {
   const getStoreIdOnly = request?.action === 'get-store-id';
   const listVisibleLeads = request?.action === 'list-visible-leads';
   const collectAllLeads = request?.action === 'collect-all-leads';
-  if (!capture && !open && !listStores && !getStoreIdOnly && !listVisibleLeads && !collectAllLeads) {
+  const detectActiveFields = request?.action === 'detect-active-fields';
+  if (
+    !capture &&
+    !open &&
+    !listStores &&
+    !getStoreIdOnly &&
+    !listVisibleLeads &&
+    !collectAllLeads &&
+    !detectActiveFields
+  ) {
     return { status: 'invalid-request' };
   }
 
@@ -111,14 +120,95 @@ export async function executeDriveCentricRequest(request) {
       return { status: 'ready', activeStoreId };
     }
 
-    if (listVisibleLeads || collectAllLeads) {
+    if (listVisibleLeads || collectAllLeads || detectActiveFields) {
       const rows = new Map();
 
-      const includePii = Boolean(request?.includePii);
-      const requestedFields = Array.isArray(request?.fields)
-        ? request.fields.filter((f) => typeof f === 'string' && f.trim())
-        : null;
+      // Explicit allowlist of non-PII exportable keys (defense-in-depth over PII_KEYS).
+      const ALLOWED_EXPORT_KEYS = new Set([
+        'customerId',
+        'storeId',
+        'storeName',
+        'deeplink',
+        'currentStageName',
+        'sourceDescription',
+        'dealDateCreated',
+        'appointmentDate',
+        'appointmentTime',
+        'appointmentStatus',
+        'appointmentType',
+        'appointmentAssignedTo',
+        'appointmentConfirmedBy',
+        'appointmentCreatedBy',
+        'confirmed',
+        'upcomingAppointmentDate',
+        'upcomingAppointmentTime',
+        'upcomingAppointmentTypeFriendly',
+        'latestAppointmentCompletedShow',
+        'appointmentGuid',
+        'dealGuid',
+        'dealId',
+        'currentStageDate',
+        'dateEngaged',
+        'dateVisit',
+        'dateProposal',
+        'dateSold',
+        'dateDelivered',
+        'soldStatus',
+        'deadReason',
+        'isSnoozed',
+        'sourceTypeFriendly',
+        'sourceDetails',
+        'websiteReferrer',
+        'responseTime',
+        'responseUserTime',
+        'dealSales1Profile',
+        'dealSales2Profile',
+        'dealBDCProfile',
+        'closer',
+        'customerSales1Profile',
+        'customerSales2Profile',
+        'customerBDCProfile',
+        'serviceAdvisorName',
+        'vehicleYearMakeModelTrim',
+        'vehicleNewUsed',
+        'vehicleYear',
+        'vehicleMake',
+        'vehicleModel',
+        'vehicleTrim',
+        'vehicleStockNumber',
+        'vehicleVIN',
+        'vehicleMSRP',
+        'vehicleMileage',
+        'tradeVehicle',
+        'tradeVIN',
+        'tradeStockNumber',
+        'tradeMileage',
+        'phoneStatus',
+        'textStatus',
+        'emailStatus',
+        'videoStatus',
+        'photoStatus',
+        'latestAttempt',
+        'latestEngagement',
+        'lastActivity',
+        'lastVisitDate',
+        'nextFollowUp',
+        'pageViews',
+        'timeOnSite',
+        'dmsDealNumber',
+        'dmsDealType',
+        'dmsDateDelivered',
+        'dmsFrontGross',
+        'dmsBackGross',
+        'dmsTotalGross',
+        'dmsRetailPrice',
+        'dmsMonthlyPayment',
+        'dmsTermMonths',
+        'dmsapr',
+        'dmsTradeAllowance'
+      ]);
 
+      // PII fields are permanently locked and never extracted.
       const PII_KEYS = new Set([
         'customerFullName',
         'customerMiniProfile',
@@ -147,9 +237,24 @@ export async function executeDriveCentricRequest(request) {
         'toNote'
       ]);
 
+      const requestedFields = Array.isArray(request?.fields)
+        ? request.fields
+            .filter((f) => typeof f === 'string')
+            .map((f) => f.trim())
+            .filter((f) => f && ALLOWED_EXPORT_KEYS.has(f) && !PII_KEYS.has(f))
+        : null;
+
       const formatCellValue = (val) => {
         if (val === null || val === undefined) return '';
-        if (typeof val === 'string') return val.trim();
+        if (val instanceof Date) {
+          if (Number.isNaN(val.getTime()) || val.getUTCFullYear() <= 1) return '';
+          return val.toISOString();
+        }
+        if (typeof val === 'string') {
+          const trimmed = val.trim();
+          if (/^0001-01-01T/i.test(trimmed)) return '';
+          return trimmed;
+        }
         if (typeof val === 'number' || typeof val === 'boolean') return String(val);
         if (Array.isArray(val)) {
           return val.map(formatCellValue).filter(Boolean).join('; ');
@@ -161,8 +266,9 @@ export async function executeDriveCentricRequest(request) {
             [val.firstName, val.lastName].filter((s) => typeof s === 'string' && s.trim()).join(' ').trim();
           if (fullName) return fullName;
           for (const k of ['count', 'total', 'label', 'displayName', 'description', 'date', 'attemptDate', 'value', 'id']) {
-            if (val[k] !== null && val[k] !== undefined && typeof val[k] !== 'object') {
-              return String(val[k]).trim();
+            if (val[k] !== null && val[k] !== undefined && (typeof val[k] !== 'object' || val[k] instanceof Date)) {
+              const formatted = formatCellValue(val[k]);
+              if (formatted !== '') return formatted;
             }
           }
           return '';
@@ -184,11 +290,12 @@ export async function executeDriveCentricRequest(request) {
         const id = normalizeId(val.customerId);
         if (!id) return null;
 
+        const appointmentId = normalizeId(val.appointmentGuid);
         const dealId =
+          appointmentId ||
           normalizeId(val.dealGuid) ||
           normalizeId(val.dealId) ||
-          (typeof val.dealId === 'number' ? String(val.dealId) : '') ||
-          normalizeId(val.appointmentGuid);
+          (typeof val.dealId === 'number' ? String(val.dealId) : '');
         const rowStoreGuid = normalizeId(val.storeId) || normalizeId(val.storeGuid) || activeStoreId;
         const stage = formatCellValue(val.currentStageName);
         const source = formatCellValue(val.sourceDescription);
@@ -207,7 +314,7 @@ export async function executeDriveCentricRequest(request) {
         const keysToExtract = requestedFields && requestedFields.length > 0 ? requestedFields : DEFAULT_EXPORT_KEYS;
         for (const key of keysToExtract) {
           if (key === 'deeplink' || key === 'customerId' || key === 'storeGuid') continue;
-          if (!includePii && PII_KEYS.has(key)) continue;
+          if (!ALLOWED_EXPORT_KEYS.has(key) || PII_KEYS.has(key)) continue;
           if (key === 'storeId') {
             record.storeId = rowStoreGuid;
             continue;
@@ -311,7 +418,36 @@ export async function executeDriveCentricRequest(request) {
         return 0;
       };
 
-      const collectViaAngularSmartListService = async () => {
+      const EMPTY_SENTINELS = new Set(['', 'Undefined', 'Not Defined', 'No Vehicle', '0m0s']);
+
+      const collectActiveKeysFromItems = (items) => {
+        const activeKeys = new Set(['deeplink', 'customerId', 'storeId']);
+        if (!Array.isArray(items)) return activeKeys;
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const apptDateStr =
+            typeof item.appointmentDate === 'string' ? item.appointmentDate.trim() : '';
+          const hasRealAppt = Boolean(
+            normalizeId(item.appointmentGuid) ||
+              (apptDateStr && !/^0001-01-01T/i.test(apptDateStr))
+          );
+          for (const key of Object.keys(item)) {
+            if (!ALLOWED_EXPORT_KEYS.has(key) || PII_KEYS.has(key) || activeKeys.has(key)) continue;
+            if (!hasRealAppt && (key === 'appointmentTime' || key === 'appointmentStatus' || key === 'confirmed')) {
+              continue;
+            }
+            const formatted = formatCellValue(item[key]);
+            if (EMPTY_SENTINELS.has(formatted)) continue;
+            if ((key === 'vehicleYear' || key === 'vehicleMileage' || key === 'pageViews') && formatted === '0') {
+              continue;
+            }
+            activeKeys.add(key);
+          }
+        }
+        return activeKeys;
+      };
+
+      const collectViaAngularSmartListService = async (sampleOnly = false) => {
         let leadsDataSvc = null;
         let apptsDataSvc = null;
 
@@ -327,18 +463,30 @@ export async function executeDriveCentricRequest(request) {
               svc.store
             ) {
               leadsDataSvc = svc;
-            } else if (typeof svc.appointmentsService?.getAppointments === 'function') {
+            } else if (
+              typeof svc.appointmentsService?.getAppointments === 'function' &&
+              svc.appointmentFiltersService
+            ) {
               apptsDataSvc = svc;
             }
           }
         }
 
-        const isApptsView = /appointment/i.test(location.pathname);
+        const headerTitle = (
+          document.querySelector(
+            'drc-smart-header .smart-list-header__title, drc-smart-header h1, drc-smart-header h2, drc-smart-header'
+          )?.textContent || ''
+        ).trim();
+        const isApptsView =
+          /appointment/i.test(headerTitle) || /appointment/i.test(location.pathname);
         const activeSvc = isApptsView && apptsDataSvc ? apptsDataSvc : leadsDataSvc || apptsDataSvc;
         if (!activeSvc) return null;
 
+        const isApptsSvc = activeSvc === apptsDataSvc;
         const targetTotal =
-          Number(activeSvc.currentSmartListService?.smartListItemsCount) ||
+          (isApptsSvc
+            ? Number(activeSvc.totalCountSubject?.getValue?.() || activeSvc.totalCountSubject?._value || 0)
+            : Number(activeSvc.currentSmartListService?.smartListItemsCount || 0)) ||
           detectTargetTotal() ||
           0;
 
@@ -346,37 +494,120 @@ export async function executeDriveCentricRequest(request) {
         const originalPageNumber = activeSvc.pageNumber;
         const originalSort = activeSvc.sort;
 
-        // Fetch in large batches (500/page, up to 100 pages = 50,000 leads) using DriveCentric's signed-in HttpClient.
-        const batchSize = 500;
-        const maxPages = 100;
+        // Fetch in large batches (500/page for Leads; 100/page with fallback to DriveCentric's pageSize for Appointments).
+        let effectiveBatchSize = sampleOnly
+          ? Math.min(50, typeof originalPageSize === 'number' && originalPageSize > 0 ? originalPageSize : 30)
+          : isApptsSvc
+            ? 100
+            : 500;
+        const maxPages = sampleOnly ? 1 : 200;
+
+        const toDateOrUndefined = (d) => {
+          if (!d) return undefined;
+          if (d instanceof Date) {
+            return Number.isNaN(d.getTime()) || d.getUTCFullYear() <= 1 ? undefined : d;
+          }
+          if (typeof d.toDate === 'function') {
+            const dt = d.toDate();
+            return dt instanceof Date && !Number.isNaN(dt.getTime()) && dt.getUTCFullYear() > 1
+              ? dt
+              : undefined;
+          }
+          if (typeof d === 'string' || typeof d === 'number') {
+            if (typeof d === 'string' && /^0001-01-01T/i.test(d.trim())) return undefined;
+            const dt = new Date(d);
+            return Number.isNaN(dt.getTime()) || dt.getUTCFullYear() <= 1 ? undefined : dt;
+          }
+          return undefined;
+        };
+
+        const hasDateRange = (obj) => Boolean(obj && (obj.startDate || obj.endDate));
+
+        const fetchPage = async (page, pageSizeOverride) => {
+          const sizeToUse = pageSizeOverride || effectiveBatchSize;
+          if (isApptsSvc) {
+            const rawSort = activeSvc.sort$?.getValue?.() || activeSvc.sort$?._value;
+            const sortVal =
+              rawSort && typeof rawSort === 'object' && Object.hasOwn(rawSort, 'orderBy')
+                ? rawSort
+                : { orderBy: null };
+            const dp = activeSvc.datePickerService;
+            const dateBetweenVal = activeSvc.dateBetween$?.getValue?.() || activeSvc.dateBetween$?._value;
+            const dpDatesVal = dp?.datesSubject$?.getValue?.() || dp?.datesSubject$?._value;
+            const rangeVal =
+              (hasDateRange(dateBetweenVal) && dateBetweenVal) ||
+              (hasDateRange(dpDatesVal) && dpDatesVal) ||
+              (dp?.startDateValue || dp?.endDateValue
+                ? { startDate: dp.startDateValue, endDate: dp.endDateValue }
+                : {});
+            const filtersVal = activeSvc.appointmentFiltersService?.appliedFilters;
+            const startDate = toDateOrUndefined(rangeVal?.startDate);
+            const endDate = toDateOrUndefined(rangeVal?.endDate);
+            return firstObservableValue(
+              activeSvc.appointmentsService.getAppointments(
+                sizeToUse,
+                page,
+                sortVal,
+                filtersVal,
+                startDate,
+                endDate
+              )
+            );
+          }
+          return firstObservableValue(activeSvc.getData(page, originalSort));
+        };
 
         try {
-          if (typeof originalPageSize === 'number') {
-            activeSvc.pageSize = batchSize;
+          if (!isApptsSvc && typeof originalPageSize === 'number') {
+            activeSvc.pageSize = effectiveBatchSize;
           }
 
           let emptyOrDuplicateStreak = 0;
-          const startPage = originalPageNumber === 0 ? 0 : 1;
+          const startPage = isApptsSvc ? 1 : originalPageNumber === 0 ? 0 : 1;
 
           for (let i = 0; i < maxPages; i += 1) {
             const page = startPage + i;
             let res;
-            if (activeSvc === apptsDataSvc && typeof activeSvc.dateBetween$?.getValue === 'function') {
-              const range = activeSvc.dateBetween$.getValue();
-              res = await firstObservableValue(activeSvc.getData(page, originalSort, undefined, range));
-            } else {
-              res = await firstObservableValue(activeSvc.getData(page, originalSort));
+            try {
+              res = await fetchPage(page);
+            } catch (err) {
+              if (isApptsSvc && i === 0) {
+                const fallbackSize =
+                  typeof originalPageSize === 'number' && originalPageSize > 0 ? originalPageSize : 30;
+                if (fallbackSize !== effectiveBatchSize) {
+                  effectiveBatchSize = fallbackSize;
+                  res = await fetchPage(page, effectiveBatchSize);
+                } else {
+                  throw err;
+                }
+              } else {
+                throw err;
+              }
             }
 
             const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
             if (items.length === 0) {
-              // If 1-based page 1 returned empty on first attempt, retry 0-based page 0 once.
-              if (i === 0 && startPage === 1) {
-                const res0 = await firstObservableValue(activeSvc.getData(0, originalSort));
-                const items0 = Array.isArray(res0?.items) ? res0.items : [];
+              if (!isApptsSvc && i === 0 && startPage === 1) {
+                const res0 = await fetchPage(0);
+                const items0 = Array.isArray(res0?.items) ? res0.items : Array.isArray(res0) ? res0 : [];
+                if (sampleOnly) {
+                  return {
+                    status: 'ready',
+                    sampledCount: items0.length,
+                    activeFields: Array.from(collectActiveKeysFromItems(items0))
+                  };
+                }
                 items0.forEach(addLeadItem);
               }
               break;
+            }
+
+            if (sampleOnly) {
+              return {
+                status: 'ready',
+                sampledCount: items.length,
+                activeFields: Array.from(collectActiveKeysFromItems(items))
+              };
             }
 
             let added = 0;
@@ -385,7 +616,7 @@ export async function executeDriveCentricRequest(request) {
             }
 
             if (targetTotal && rows.size >= targetTotal) break;
-            if (items.length < Math.min(batchSize, 25)) break;
+            if (!targetTotal && items.length < effectiveBatchSize) break;
 
             if (added === 0) {
               emptyOrDuplicateStreak += 1;
@@ -399,7 +630,7 @@ export async function executeDriveCentricRequest(request) {
 
           return {
             status: 'ready',
-            method: 'angular-service',
+            method: isApptsSvc ? 'angular-appointments' : 'angular-service',
             activeStoreId,
             targetTotal,
             leads: Array.from(rows.values())
@@ -407,7 +638,7 @@ export async function executeDriveCentricRequest(request) {
         } catch {
           return null;
         } finally {
-          if (typeof originalPageSize === 'number') {
+          if (!isApptsSvc && typeof originalPageSize === 'number') {
             activeSvc.pageSize = originalPageSize;
           }
           if (originalPageNumber !== undefined) {
@@ -418,6 +649,18 @@ export async function executeDriveCentricRequest(request) {
           }
         }
       };
+
+      if (detectActiveFields) {
+        const sampleResult = await collectViaAngularSmartListService(true);
+        if (sampleResult && Array.isArray(sampleResult.activeFields) && sampleResult.sampledCount > 0) {
+          return sampleResult;
+        }
+        return {
+          status: 'ready',
+          sampledCount: 0,
+          activeFields: []
+        };
+      }
 
       if (collectAllLeads) {
         // 1. Prefer DriveCentric's native Angular Smart List service (zero scrolling, scales to 30k+ leads).

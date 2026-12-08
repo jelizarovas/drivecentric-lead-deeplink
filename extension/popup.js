@@ -4,6 +4,8 @@ const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 
 const statusDot = document.getElementById('status-dot');
 const versionLabel = document.getElementById('version-label');
+const updateLink = document.getElementById('update-link');
+const updateLabel = document.getElementById('update-label');
 const settingsToggle = document.getElementById('settings-toggle');
 const settingsBackBtn = document.getElementById('settings-back-btn');
 const mainView = document.getElementById('main-view');
@@ -344,6 +346,7 @@ async function refreshStatus() {
 
     renderDestination(res);
     renderActivity(recentLogs);
+    renderUpdateNotice(res.updateInfo);
     updateOpenButtonState();
   } catch {
     statusDot.dataset.state = 'error';
@@ -458,7 +461,10 @@ pasteBtn.addEventListener('click', async () => {
 openForm.addEventListener('submit', handleOpenSubmit);
 
 function csvEscape(value) {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  if (/^[\t\r ]*[=+\-@]/.test(str) && !/^-?\d+(\.\d+)?$/.test(str.trim())) {
+    str = `'${str}`;
+  }
   return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 
@@ -719,6 +725,33 @@ settingsForm.addEventListener('submit', async (event) => {
   }
 });
 
+function isValidGitHubReleaseUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === 'https:' &&
+      u.hostname === 'github.com' &&
+      u.pathname.startsWith('/jelizarovas/drivecentric-lead-deeplink/releases/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function renderUpdateNotice(updateInfo) {
+  if (!updateLink || !updateLabel) return;
+  const url = updateInfo?.downloadUrl || updateInfo?.releaseUrl || '';
+  if (updateInfo?.hasUpdate && isValidGitHubReleaseUrl(url)) {
+    updateLink.href = url;
+    updateLabel.textContent = `${updateInfo.latestTag || 'Update'} ↓`;
+    updateLink.title = `Download ${updateInfo.latestTag || 'latest release'} from GitHub`;
+    updateLink.hidden = false;
+  } else {
+    updateLink.hidden = true;
+  }
+}
+
 // Initialize version from manifest when available
 try {
   const manifest = chrome.runtime?.getManifest?.();
@@ -730,3 +763,9 @@ try {
 }
 
 refreshStatus();
+chrome.runtime
+  ?.sendMessage?.({ type: 'DC_CHECK_UPDATE' })
+  .then((res) => {
+    if (res?.ok && res.updateInfo) renderUpdateNotice(res.updateInfo);
+  })
+  .catch(() => {});

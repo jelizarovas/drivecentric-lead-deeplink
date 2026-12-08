@@ -82,3 +82,40 @@ test('popup script enforces Escape close, inert toggling, late clipboard guard, 
   assert.match(popupJs, /if \(inputVersion !== versionAtClick\) return;/);
   assert.match(popupJs, /Your lead ID was kept so you can retry/);
 });
+
+test('v0.1.5 export privacy: allowlist/PII sync, zero innerHTML, CSV formula neutralization, and modal cleanup', () => {
+  const bridgeJs = fs.readFileSync(path.join(ROOT, 'extension/content/drivecentric-bridge.js'), 'utf8');
+
+  assert.doesNotMatch(bridgeJs, /\.innerHTML\s*=/);
+  assert.match(bridgeJs, /activeModalCleanup/);
+  assert.match(bridgeJs, /\/\^\[\\t\\r \]\*\[=\+\\-@\]\//);
+  assert.match(popupJs, /\/\^\[\\t\\r \]\*\[=\+\\-@\]\//);
+
+  // Every pii: true key in FIELD_CATALOG must exist in PII_KEYS and NOT in ALLOWED_EXPORT_KEYS.
+  const piiCatalogKeys = [...bridgeJs.matchAll(/\{\s*key:\s*'([^']+)'[^}]*pii:\s*true/g)].map((m) => m[1]);
+  assert.ok(piiCatalogKeys.length >= 16);
+
+  const piiSetBlock = openerJs.match(/const PII_KEYS = new Set\(\[([\s\S]*?)\]\);/)?.[1] || '';
+  const allowSetBlock = openerJs.match(/const ALLOWED_EXPORT_KEYS = new Set\(\[([\s\S]*?)\]\);/)?.[1] || '';
+  const piiKeys = new Set([...piiSetBlock.matchAll(/'([^']+)'/g)].map((m) => m[1]));
+  const allowedKeys = new Set([...allowSetBlock.matchAll(/'([^']+)'/g)].map((m) => m[1]));
+
+  for (const key of piiCatalogKeys) {
+    assert.ok(piiKeys.has(key), `PII key ${key} missing from PII_KEYS`);
+    assert.ok(!allowedKeys.has(key), `PII key ${key} must not be in ALLOWED_EXPORT_KEYS`);
+  }
+  for (const key of piiKeys) {
+    assert.ok(!allowedKeys.has(key), `PII key ${key} overlaps ALLOWED_EXPORT_KEYS`);
+  }
+});
+
+test('v0.1.5 GitHub update notification: strict URL validation, credentials omit, and visible focus ring', () => {
+  const bgJs = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+  assert.match(bgJs, /isValidGitHubReleaseUrl/);
+  assert.match(bgJs, /u\.pathname\.startsWith\('\/jelizarovas\/drivecentric-lead-deeplink\/releases\/'\)/);
+  assert.match(bgJs, /credentials:\s*'omit'/);
+  assert.match(popupJs, /isValidGitHubReleaseUrl/);
+  assert.match(popupHtml, /id="update-link"[\s\S]*rel="noopener noreferrer"[\s\S]*hidden/);
+  assert.match(popupCss, /\.update-pill:focus-visible\s*\{[\s\S]*outline:\s*2px solid #93c5fd;/);
+  assert.doesNotMatch(popupCss, /var\(--focus-ring\)/);
+});

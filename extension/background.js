@@ -424,12 +424,7 @@ async function handleListStores() {
   };
 }
 
-async function handleListVisibleLeads(
-  explicitTabId = null,
-  collectAll = false,
-  includePii = false,
-  fields = null
-) {
+async function handleListVisibleLeads(explicitTabId = null, collectAll = false, fields = null) {
   let tabId = explicitTabId;
   if (!Number.isInteger(tabId)) {
     const { targetTab } = await findBestDriveCentricTab();
@@ -446,7 +441,6 @@ async function handleListVisibleLeads(
     args: [
       {
         action: collectAll ? 'collect-all-leads' : 'list-visible-leads',
-        includePii: Boolean(includePii),
         fields: Array.isArray(fields) ? fields : null
       }
     ]
@@ -461,7 +455,129 @@ async function handleListVisibleLeads(
   };
 }
 
+const GITHUB_RELEASE_API =
+  'https://api.github.com/repos/jelizarovas/drivecentric-lead-deeplink/releases/latest';
+const GITHUB_RELEASES_FALLBACK =
+  'https://github.com/jelizarovas/drivecentric-lead-deeplink/releases/latest';
+const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000;
+
+function isValidGitHubReleaseUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === 'https:' &&
+      u.hostname === 'github.com' &&
+      u.pathname.startsWith('/jelizarovas/drivecentric-lead-deeplink/releases/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function compareSemver(a, b) {
+  const parse = (v) =>
+    String(v || '')
+      .replace(/^v/i, '')
+      .split('.')
+      .map((part) => Number.parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+async function syncUpdateBadge(hasUpdate) {
+  try {
+    if (!chrome.action?.setBadgeText) return;
+    await chrome.action.setBadgeText({ text: hasUpdate ? '•' : '' });
+    if (hasUpdate) {
+      await chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' });
+      if (chrome.action.setBadgeTextColor) {
+        await chrome.action.setBadgeTextColor({ color: '#ffffff' });
+      }
+    }
+  } catch {
+    // ignore badge errors
+  }
+}
+
+async function checkForExtensionUpdate(force = false) {
+  const currentVersion = chrome.runtime.getManifest()?.version || '0.0.0';
+  const { dcUpdateCheck: rawCached = null } = await chrome.storage.local.get('dcUpdateCheck');
+  const validCached =
+    rawCached && rawCached.currentVersion === currentVersion ? rawCached : null;
+
+  if (rawCached && !validCached) {
+    await chrome.storage.local.remove('dcUpdateCheck');
+    await syncUpdateBadge(false);
+  }
+
+  if (
+    !force &&
+    validCached &&
+    typeof validCached.checkedAt === 'number' &&
+    Date.now() - validCached.checkedAt < UPDATE_CHECK_TTL_MS
+  ) {
+    await syncUpdateBadge(Boolean(validCached.hasUpdate));
+    return validCached;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(GITHUB_RELEASE_API, {
+      credentials: 'omit',
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller.signal
+    });
+    if (!res.ok) return validCached;
+    const data = await res.json();
+    const latestTag = typeof data?.tag_name === 'string' ? data.tag_name.trim() : '';
+    const latestVersion = latestTag.replace(/^v/i, '');
+    if (!latestVersion) return validCached;
+
+    const releaseUrl = isValidGitHubReleaseUrl(data?.html_url)
+      ? data.html_url
+      : GITHUB_RELEASES_FALLBACK;
+    const zipAsset = Array.isArray(data?.assets)
+      ? data.assets.find(
+          (a) =>
+            typeof a?.name === 'string' &&
+            a.name.endsWith('.zip') &&
+            isValidGitHubReleaseUrl(a?.browser_download_url)
+        )
+      : null;
+    const downloadUrl = zipAsset ? zipAsset.browser_download_url : releaseUrl;
+    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+
+    const info = {
+      currentVersion,
+      latestVersion,
+      latestTag: latestTag || `v${latestVersion}`,
+      hasUpdate,
+      downloadUrl,
+      releaseUrl,
+      checkedAt: Date.now()
+    };
+    await chrome.storage.local.set({ dcUpdateCheck: info });
+    await syncUpdateBadge(hasUpdate);
+    return info;
+  } catch {
+    return validCached;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
+  checkForExtensionUpdate(true).catch(() => {});
   try {
     const tabs = await chrome.tabs.query({});
     for (const tab of tabs) {
@@ -475,6 +591,10 @@ chrome.runtime.onInstalled.addListener(async () => {
   } catch {
     // ignore startup injection errors
   }
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  checkForExtensionUpdate(false).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -514,10 +634,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DC_EXPORT_ALL_PAGE_LEADS') {
+    if (sender?.tab && !isDriveCentricUrl(sender.tab.url)) {
+      sendResponse({ ok: false, error: 'Export is only allowed from a DriveCentric tab.' });
+      return false;
+    }
     handleListVisibleLeads(
       sender?.tab?.id ?? null,
       true,
-      Boolean(message.includePii),
       Array.isArray(message.fields) ? message.fields : null
     )
       .then((res) => sendResponse(res))
@@ -525,11 +648,56 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'DC_DETECT_ACTIVE_FIELDS') {
+    if (sender?.tab && !isDriveCentricUrl(sender.tab.url)) {
+      sendResponse({ ok: false, error: 'Field detection is only allowed from a DriveCentric tab.' });
+      return false;
+    }
+    (async () => {
+      let tabId = sender?.tab?.id ?? null;
+      if (!Number.isInteger(tabId)) {
+        const { targetTab } = await findBestDriveCentricTab();
+        if (!targetTab) return { ok: false, error: 'No open DriveCentric tab found.' };
+        tabId = targetTab.id;
+      }
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        world: 'MAIN',
+        func: executeDriveCentricRequest,
+        args: [{ action: 'detect-active-fields' }]
+      });
+      return { ok: true, result: results?.[0]?.result || { status: 'ready', activeFields: [] } };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === 'DC_CHECK_UPDATE') {
+    checkForExtensionUpdate(Boolean(message.force))
+      .then((updateInfo) => sendResponse({ ok: true, updateInfo }))
+      .catch(() => sendResponse({ ok: false, updateInfo: null }));
+    return true;
+  }
+
   if (message.type === 'DC_GET_STATUS') {
     (async () => {
       const settings = await getSettings();
       const { targetTab, allMatchingTabs, windowById } = await findBestDriveCentricTab();
-      const { dcRecentLogs = [] } = await chrome.storage.local.get('dcRecentLogs');
+      const { dcRecentLogs = [], dcUpdateCheck = null } = await chrome.storage.local.get([
+        'dcRecentLogs',
+        'dcUpdateCheck'
+      ]);
+      const currentVersion = chrome.runtime.getManifest()?.version || '0.0.0';
+      const validUpdateInfo =
+        dcUpdateCheck &&
+        dcUpdateCheck.currentVersion === currentVersion &&
+        compareSemver(dcUpdateCheck.latestVersion, currentVersion) > 0
+          ? dcUpdateCheck
+          : null;
+      if (!validUpdateInfo && dcUpdateCheck?.hasUpdate) {
+        syncUpdateBadge(false).catch(() => {});
+      }
       sendResponse({
         ok: true,
         settings,
@@ -548,7 +716,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             isTarget: t.id === targetTab?.id
           };
         }),
-        recentLogs: dcRecentLogs
+        recentLogs: dcRecentLogs,
+        updateInfo: validUpdateInfo
       });
     })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

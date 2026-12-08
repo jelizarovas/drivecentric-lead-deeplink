@@ -137,14 +137,15 @@
 
   function getDefaultConfig() {
     return {
-      disablePii: true,
-      columns: FIELD_CATALOG.map((f) => ({ key: f.key, enabled: f.defaultEnabled }))
+      columns: FIELD_CATALOG.map((f) => ({
+        key: f.key,
+        enabled: f.pii ? false : f.defaultEnabled
+      }))
     };
   }
 
   function normalizeConfig(saved) {
     if (!saved || typeof saved !== 'object') return getDefaultConfig();
-    const disablePii = saved.disablePii !== false;
     const seen = new Set();
     const cols = [];
 
@@ -155,9 +156,10 @@
         }
         seen.add(item.key);
         const meta = FIELD_BY_KEY.get(item.key);
+        // PII fields are permanently locked and never enabled.
         cols.push({
           key: item.key,
-          enabled: disablePii && meta.pii ? false : Boolean(item.enabled)
+          enabled: meta.pii ? false : Boolean(item.enabled)
         });
       }
     }
@@ -166,12 +168,12 @@
       if (!seen.has(f.key)) {
         cols.push({
           key: f.key,
-          enabled: disablePii && f.pii ? false : f.defaultEnabled
+          enabled: f.pii ? false : f.defaultEnabled
         });
       }
     }
 
-    return { disablePii, columns: cols };
+    return { columns: cols };
   }
 
   let exportConfig = getDefaultConfig();
@@ -232,7 +234,10 @@
   }
 
   function csvEscape(value) {
-    const str = String(value ?? '');
+    let str = String(value ?? '');
+    if (/^[\t\r ]*[=+\-@]/.test(str) && !/^-?\d+(\.\d+)?$/.test(str.trim())) {
+      str = `'${str}`;
+    }
     return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
   }
 
@@ -253,8 +258,7 @@
   function getActiveColumns() {
     return exportConfig.columns.filter((c) => {
       const meta = FIELD_BY_KEY.get(c.key);
-      if (!meta) return false;
-      if (exportConfig.disablePii && meta.pii) return false;
+      if (!meta || meta.pii) return false;
       return c.enabled;
     });
   }
@@ -263,23 +267,18 @@
     if (btn.disabled) return;
     const activeColumns = getActiveColumns();
     if (activeColumns.length === 0) {
-      showBanner('Select at least one export field in the dropdown first.', 'warn');
+      showBanner('Select at least one export field first.', 'warn');
       return;
     }
-
-    const includePii =
-      !exportConfig.disablePii &&
-      activeColumns.some((c) => FIELD_BY_KEY.get(c.key)?.pii);
 
     btn.disabled = true;
     const originalText = btn.textContent;
     btn.textContent = 'Exporting...';
-    showBanner('Fetching filtered leads via DriveCentric Smart List service...', 'info');
+    showBanner('Fetching filtered records via DriveCentric Smart List service...', 'info');
 
     try {
       const res = await chrome.runtime.sendMessage({
         type: 'DC_EXPORT_ALL_PAGE_LEADS',
-        includePii,
         fields: activeColumns.map((c) => c.key)
       });
       if (!res?.ok || res.result?.status !== 'ready') {
@@ -368,9 +367,10 @@
         box-sizing: border-box;
       }
       .dc-em-dialog {
-        width: 440px;
-        max-width: 100%;
-        max-height: 84vh;
+        width: 760px;
+        max-width: calc(100vw - 32px);
+        height: 78vh;
+        max-height: 640px;
         display: flex;
         flex-direction: column;
         background: radial-gradient(circle at 100% 0%, #1b2847 0%, transparent 65%), #0b0e16;
@@ -386,6 +386,25 @@
         justify-content: space-between;
         gap: 12px;
         padding: 14px 8px 12px 16px;
+        flex-shrink: 0;
+      }
+      .dc-em-header-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .dc-em-pii-lock-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: #78350f66;
+        border: 1px solid #b45309;
+        color: #fcd34d;
+        font-size: 11px;
+        font-weight: 700;
+        white-space: nowrap;
       }
       .dc-em-brand {
         display: flex;
@@ -440,13 +459,80 @@
       .dc-em-icon-btn:hover { background: #ffffff0e; color: #f5f7ff; }
       .dc-em-icon-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; background: #ffffff1f; color: #f5f7ff; }
 
-      .dc-em-search-wrap {
-        padding: 4px 16px 12px;
+      .dc-em-divider { height: 1px; background: #ffffff14; flex-shrink: 0; }
+
+      /* Two-column body where each column scrolls independently */
+      .dc-em-columns {
+        display: grid;
+        grid-template-columns: 1.2fr 0.95fr;
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
       }
+      @media (max-width: 680px) {
+        .dc-em-columns {
+          grid-template-columns: 1fr;
+          grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+        }
+        .dc-em-pane.right {
+          border-left: none;
+          border-top: 1px solid #ffffff14;
+        }
+      }
+      .dc-em-pane {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        overflow: hidden;
+      }
+      .dc-em-pane.right {
+        border-left: 1px solid #ffffff14;
+      }
+      .dc-em-pane-top {
+        padding: 10px 14px;
+        border-bottom: 1px solid #ffffff14;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      .dc-em-pane-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .dc-em-pane-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .dc-em-mini-btn {
+        min-height: 28px;
+        padding: 0 8px;
+        border: none;
+        border-radius: 5px;
+        background: transparent;
+        color: #93c5fd;
+        font: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 140ms ease;
+      }
+      .dc-em-mini-btn:hover { background: #ffffff12; }
+      .dc-em-mini-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; }
+      .dc-em-mini-btn.active {
+        background: #1d4ed8;
+        color: #ffffff;
+      }
+      .dc-em-mini-btn.active:hover { background: #2563eb; }
+      .dc-em-tag.empty { background: #ffffff0a; color: #64748b; }
+
       .dc-em-search {
         width: 100%;
-        min-height: 44px;
-        padding: 0 12px;
+        min-height: 38px;
+        padding: 0 11px;
         border: 1px solid #55627e;
         border-radius: 6px;
         background: #131826;
@@ -459,70 +545,14 @@
       .dc-em-search::placeholder { color: #8390ad; }
       .dc-em-search:focus { background: #1c2438; border-color: #93c5fd; }
 
-      .dc-em-pii-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        min-height: 48px;
-        padding: 8px 16px;
-        cursor: pointer;
-        user-select: none;
-        transition: background-color 140ms ease;
-      }
-      .dc-em-pii-row:hover { background: #ffffff0e; }
-      .dc-em-pii-copy { display: flex; flex-direction: column; }
-      .dc-em-pii-title { font-size: 14px; font-weight: 600; color: #f5f7ff; }
-      .dc-em-pii-hint { font-size: 12px; color: #a6b0c8; }
-
-      /* Vibink 36x22px binary switch */
-      .dc-em-switch {
-        position: relative;
-        width: 36px;
-        height: 22px;
-        flex-shrink: 0;
-      }
-      .dc-em-switch input {
-        opacity: 0;
-        width: 36px;
-        height: 22px;
-        margin: 0;
-        position: absolute;
-        inset: 0;
-        cursor: pointer;
-        z-index: 2;
-      }
-      .dc-em-switch-track {
-        position: absolute;
-        inset: 0;
-        border-radius: 999px;
-        background: #475569;
-        transition: background-color 140ms ease;
-      }
-      .dc-em-switch-thumb {
-        position: absolute;
-        top: 2px;
-        left: 2px;
-        width: 18px;
-        height: 18px;
-        border-radius: 999px;
-        background: #ffffff;
-        transition: transform 140ms ease;
-      }
-      .dc-em-switch input:checked ~ .dc-em-switch-track { background: #2563eb; }
-      .dc-em-switch input:checked ~ .dc-em-switch-thumb { transform: translateX(14px); }
-      .dc-em-switch input:focus-visible ~ .dc-em-switch-track { outline: 2px solid #93c5fd; outline-offset: 2px; }
-
-      .dc-em-divider { height: 1px; background: #ffffff14; flex-shrink: 0; }
-
-      .dc-em-body {
-        overflow-y: auto;
+      .dc-em-scroll {
         flex: 1;
+        min-height: 0;
+        overflow-y: auto;
         display: flex;
         flex-direction: column;
       }
       .dc-em-section-label {
-        padding: 10px 16px 6px;
         font-size: 11px;
         font-weight: 700;
         letter-spacing: 0.04em;
@@ -532,9 +562,9 @@
       .dc-em-selected-row {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
         min-height: 40px;
-        padding: 6px 12px 6px 16px;
+        padding: 6px 10px 6px 14px;
         cursor: grab;
         user-select: none;
         border-top: 1px solid transparent;
@@ -561,25 +591,32 @@
       .dc-em-remove:hover { background: #ffffff14; color: #fda4af; }
       .dc-em-remove:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; }
 
+      .dc-em-group-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 42px;
+        padding-right: 8px;
+        transition: background-color 140ms ease;
+      }
+      .dc-em-group-row:hover { background: #ffffff0a; }
       .dc-em-group-btn {
-        width: 100%;
-        min-height: 44px;
-        padding: 8px 16px;
+        flex: 1;
+        min-height: 42px;
+        padding: 8px 8px 8px 14px;
         border: none;
         background: transparent;
         color: #f5f7ff;
         font: inherit;
-        font-size: 14px;
+        font-size: 13px;
         font-weight: 600;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
+        gap: 8px;
         cursor: pointer;
         text-align: left;
-        transition: background-color 140ms ease;
       }
-      .dc-em-group-btn:hover { background: #ffffff0e; }
       .dc-em-group-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; background: #ffffff1f; }
       .dc-em-group-left { display: flex; align-items: center; gap: 8px; }
       .dc-em-tag {
@@ -598,21 +635,21 @@
         display: flex;
         align-items: center;
         gap: 10px;
-        min-height: 40px;
-        padding: 6px 16px 6px 28px;
+        min-height: 38px;
+        padding: 5px 14px 5px 26px;
         cursor: pointer;
         user-select: none;
         transition: background-color 140ms ease;
       }
       .dc-em-field-row:hover { background: #ffffff0e; }
-      .dc-em-field-row.locked { opacity: 0.45; cursor: not-allowed; }
+      .dc-em-field-row.locked { opacity: 0.42; cursor: not-allowed; }
       .dc-em-field-key {
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 11px;
         color: #8390ad;
         flex-shrink: 0;
       }
-      .dc-em-empty { padding: 8px 16px 12px; font-size: 13px; color: #a6b0c8; }
+      .dc-em-empty { padding: 14px; font-size: 13px; color: #a6b0c8; }
 
       .dc-em-footer {
         display: flex;
@@ -621,6 +658,7 @@
         gap: 10px;
         padding: 12px 16px;
         border-top: 1px solid #ffffff14;
+        flex-shrink: 0;
       }
       .dc-em-footer-meta { font-size: 12px; color: #a6b0c8; }
       .dc-em-footer-actions { display: flex; align-items: center; gap: 6px; }
@@ -662,7 +700,14 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
+  let activeModalCleanup = null;
+
   function closeModal() {
+    if (activeModalCleanup) {
+      const fn = activeModalCleanup;
+      activeModalCleanup = null;
+      fn();
+    }
     const backdrop = document.getElementById(EXPORT_MENU_ID);
     if (backdrop) backdrop.remove();
   }
@@ -700,6 +745,14 @@
     stack.append(title, sub);
     brand.append(mark, stack);
 
+    const headerRight = document.createElement('div');
+    headerRight.className = 'dc-em-header-right';
+
+    const piiLockPill = document.createElement('span');
+    piiLockPill.className = 'dc-em-pii-lock-pill';
+    piiLockPill.textContent = '🔒 PII Locked';
+    piiLockPill.title = 'PII fields are permanently disabled and cannot be exported';
+
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'dc-em-icon-btn';
@@ -707,181 +760,277 @@
     closeBtn.setAttribute('aria-label', 'Close');
     closeBtn.addEventListener('click', () => cleanup());
 
-    header.append(brand, closeBtn);
+    headerRight.append(piiLockPill, closeBtn);
+    header.append(brand, headerRight);
     modal.appendChild(header);
-
-    // Search field
-    const searchWrap = document.createElement('div');
-    searchWrap.className = 'dc-em-search-wrap';
-    const searchInput = document.createElement('input');
-    searchInput.type = 'search';
-    searchInput.className = 'dc-em-search';
-    searchInput.placeholder = 'Search fields (appointment, vehicle, gross...)';
-    searchInput.addEventListener('input', () => renderList());
-    searchWrap.appendChild(searchInput);
-    modal.appendChild(searchWrap);
-
-    // Edge-to-edge Disable PII binary switch row
-    const piiRow = document.createElement('label');
-    piiRow.className = 'dc-em-pii-row';
-    const piiCopy = document.createElement('span');
-    piiCopy.className = 'dc-em-pii-copy';
-    const piiTitle = document.createElement('span');
-    piiTitle.className = 'dc-em-pii-title';
-    piiTitle.textContent = 'Disable PII fields';
-    const piiHint = document.createElement('span');
-    piiHint.className = 'dc-em-pii-hint';
-    piiHint.textContent = 'Blocks customer names, phones, emails, addresses, and notes';
-    piiCopy.append(piiTitle, piiHint);
-
-    const switchWrap = document.createElement('span');
-    switchWrap.className = 'dc-em-switch';
-    const piiToggle = document.createElement('input');
-    piiToggle.type = 'checkbox';
-    piiToggle.checked = exportConfig.disablePii;
-    const switchTrack = document.createElement('span');
-    switchTrack.className = 'dc-em-switch-track';
-    const switchThumb = document.createElement('span');
-    switchThumb.className = 'dc-em-switch-thumb';
-    piiToggle.addEventListener('change', async () => {
-      exportConfig.disablePii = piiToggle.checked;
-      if (exportConfig.disablePii) {
-        exportConfig.columns = exportConfig.columns.map((c) =>
-          FIELD_BY_KEY.get(c.key)?.pii ? { ...c, enabled: false } : c
-        );
-      }
-      await saveConfig();
-      renderList();
-    });
-    switchWrap.append(piiToggle, switchTrack, switchThumb);
-    piiRow.append(piiCopy, switchWrap);
-    modal.appendChild(piiRow);
 
     const divTop = document.createElement('div');
     divTop.className = 'dc-em-divider';
     modal.appendChild(divTop);
 
-    // Scrollable body
-    const listEl = document.createElement('div');
-    listEl.className = 'dc-em-body';
+    // Two-column layout: Left = Grouped Field Catalog + Search, Right = Selected Order (drag-reorder)
+    const columnsWrap = document.createElement('div');
+    columnsWrap.className = 'dc-em-columns';
+
+    // Left pane
+    const leftPane = document.createElement('div');
+    leftPane.className = 'dc-em-pane';
+
+    const leftTop = document.createElement('div');
+    leftTop.className = 'dc-em-pane-top';
+
+    const searchInput = document.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'dc-em-search';
+    searchInput.placeholder = 'Search fields (appointment, vehicle, gross...)';
+    searchInput.addEventListener('input', () => renderAll());
+
+    let showAllFields = false;
+    let activeFieldKeys = null; // null = loading, Set = detected populated keys on this view
+    let modalAlive = true;
+
+    const isFieldVisibleInCatalog = (meta) => {
+      if (!meta) return false;
+      if (showAllFields) return true;
+      if (!activeFieldKeys || activeFieldKeys.size === 0) return !meta.pii;
+      return activeFieldKeys.has(meta.key);
+    };
+
+    const leftBar = document.createElement('div');
+    leftBar.className = 'dc-em-pane-bar';
+    const leftLabel = document.createElement('span');
+    leftLabel.className = 'dc-em-section-label';
+    leftLabel.textContent = 'Active fields';
+
+    const leftActions = document.createElement('div');
+    leftActions.className = 'dc-em-pane-actions';
+
+    const showAllBtn = document.createElement('button');
+    showAllBtn.type = 'button';
+    showAllBtn.className = 'dc-em-mini-btn';
+    showAllBtn.setAttribute('aria-pressed', 'false');
+    showAllBtn.textContent = 'Show all';
+    showAllBtn.title = 'Toggle between active populated fields on this view and all catalog fields';
+    showAllBtn.addEventListener('click', () => {
+      showAllFields = !showAllFields;
+      showAllBtn.classList.toggle('active', showAllFields);
+      showAllBtn.setAttribute('aria-pressed', showAllFields ? 'true' : 'false');
+      showAllBtn.textContent = showAllFields ? 'Active only' : 'Show all';
+      renderCatalogPane();
+    });
+
+    const selectAllBtn = document.createElement('button');
+    selectAllBtn.type = 'button';
+    selectAllBtn.className = 'dc-em-mini-btn';
+    selectAllBtn.textContent = 'Select all';
+    selectAllBtn.addEventListener('click', async () => {
+      const q = (searchInput.value || '').trim().toLowerCase();
+      for (const col of exportConfig.columns) {
+        const meta = FIELD_BY_KEY.get(col.key);
+        if (!meta || meta.pii) continue;
+        if (!isFieldVisibleInCatalog(meta)) continue;
+        if (
+          q &&
+          !meta.label.toLowerCase().includes(q) &&
+          !meta.key.toLowerCase().includes(q) &&
+          !meta.group.toLowerCase().includes(q)
+        ) {
+          continue;
+        }
+        col.enabled = true;
+      }
+      await saveConfig();
+      renderAll();
+    });
+
+    const deselectAllBtn = document.createElement('button');
+    deselectAllBtn.type = 'button';
+    deselectAllBtn.className = 'dc-em-mini-btn';
+    deselectAllBtn.textContent = 'Deselect all';
+    deselectAllBtn.addEventListener('click', async () => {
+      const q = (searchInput.value || '').trim().toLowerCase();
+      for (const col of exportConfig.columns) {
+        const meta = FIELD_BY_KEY.get(col.key);
+        if (!meta || meta.pii) continue;
+        if (!isFieldVisibleInCatalog(meta)) continue;
+        if (
+          q &&
+          !meta.label.toLowerCase().includes(q) &&
+          !meta.key.toLowerCase().includes(q) &&
+          !meta.group.toLowerCase().includes(q)
+        ) {
+          continue;
+        }
+        col.enabled = false;
+      }
+      await saveConfig();
+      renderAll();
+    });
+
+    leftActions.append(showAllBtn, selectAllBtn, deselectAllBtn);
+    leftBar.append(leftLabel, leftActions);
+    leftTop.append(searchInput, leftBar);
+
+    const catalogScroll = document.createElement('div');
+    catalogScroll.className = 'dc-em-scroll';
+    leftPane.append(leftTop, catalogScroll);
+
+    // Right pane
+    const rightPane = document.createElement('div');
+    rightPane.className = 'dc-em-pane right';
+
+    const rightTop = document.createElement('div');
+    rightTop.className = 'dc-em-pane-top';
+    const rightBar = document.createElement('div');
+    rightBar.className = 'dc-em-pane-bar';
+    const rightLabel = document.createElement('span');
+    rightLabel.className = 'dc-em-section-label';
+    rightLabel.textContent = 'Selected order · drag to reorder';
+
+    const clearSelectedBtn = document.createElement('button');
+    clearSelectedBtn.type = 'button';
+    clearSelectedBtn.className = 'dc-em-mini-btn';
+    clearSelectedBtn.textContent = 'Clear';
+    clearSelectedBtn.addEventListener('click', async () => {
+      for (const col of exportConfig.columns) col.enabled = false;
+      await saveConfig();
+      renderAll();
+    });
+
+    rightBar.append(rightLabel, clearSelectedBtn);
+    rightTop.appendChild(rightBar);
+
+    const selectedScroll = document.createElement('div');
+    selectedScroll.className = 'dc-em-scroll';
+    rightPane.append(rightTop, selectedScroll);
+
+    columnsWrap.append(leftPane, rightPane);
+    modal.appendChild(columnsWrap);
 
     const expandedGroups = new Set(['Core', 'Appointments']);
     let draggedKey = null;
 
-    function renderList() {
-      listEl.textContent = '';
-      const q = (searchInput.value || '').trim().toLowerCase();
-      const colByKey = new Map(exportConfig.columns.map((c) => [c.key, c]));
+    function renderSelectedPane() {
+      const prevScrollTop = selectedScroll.scrollTop;
+      selectedScroll.textContent = '';
       const activeCols = getActiveColumns();
+      rightLabel.textContent = `Selected order (${activeCols.length})`;
 
-      if (!q) {
-        const orderLabel = document.createElement('div');
-        orderLabel.className = 'dc-em-section-label';
-        orderLabel.textContent = `Selected order · drag to reorder (${activeCols.length})`;
-        listEl.appendChild(orderLabel);
-
-        if (activeCols.length === 0) {
-          const empty = document.createElement('div');
-          empty.className = 'dc-em-empty';
-          empty.textContent = 'No fields selected. Choose fields from a category below.';
-          listEl.appendChild(empty);
-        } else {
-          activeCols.forEach((col, idx) => {
-            const meta = FIELD_BY_KEY.get(col.key);
-            if (!meta) return;
-
-            const row = document.createElement('div');
-            row.className = 'dc-em-selected-row';
-            row.draggable = true;
-            row.dataset.key = col.key;
-
-            row.addEventListener('dragstart', (e) => {
-              draggedKey = col.key;
-              row.style.opacity = '0.35';
-              if (e.dataTransfer) {
-                e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', col.key);
-              }
-            });
-            row.addEventListener('dragend', () => {
-              draggedKey = null;
-              row.style.opacity = '1';
-              row.classList.remove('is-drop');
-            });
-            row.addEventListener('dragover', (e) => {
-              e.preventDefault();
-              row.classList.add('is-drop');
-            });
-            row.addEventListener('dragleave', () => {
-              row.classList.remove('is-drop');
-            });
-            row.addEventListener('drop', async (e) => {
-              e.preventDefault();
-              row.classList.remove('is-drop');
-              const fromKey = draggedKey || e.dataTransfer?.getData('text/plain');
-              const toKey = col.key;
-              if (!fromKey || fromKey === toKey) return;
-
-              const fromIdx = exportConfig.columns.findIndex((c) => c.key === fromKey);
-              const toIdx = exportConfig.columns.findIndex((c) => c.key === toKey);
-              if (fromIdx === -1 || toIdx === -1) return;
-
-              const [moved] = exportConfig.columns.splice(fromIdx, 1);
-              exportConfig.columns.splice(toIdx, 0, moved);
-              await saveConfig();
-              renderList();
-            });
-
-            const handle = document.createElement('span');
-            handle.className = 'dc-em-handle';
-            handle.textContent = '⋮⋮';
-
-            const num = document.createElement('span');
-            num.className = 'dc-em-index';
-            num.textContent = `${idx + 1}.`;
-
-            const label = document.createElement('span');
-            label.className = 'dc-em-row-label';
-            label.textContent = meta.label;
-
-            const removeBtn = document.createElement('button');
-            removeBtn.type = 'button';
-            removeBtn.className = 'dc-em-remove';
-            removeBtn.textContent = '✕';
-            removeBtn.setAttribute('aria-label', `Remove ${meta.label}`);
-            removeBtn.addEventListener('click', async () => {
-              col.enabled = false;
-              await saveConfig();
-              renderList();
-            });
-
-            row.append(handle, num, label);
-            if (meta.pii) {
-              const badge = document.createElement('span');
-              badge.className = 'dc-em-tag pii';
-              badge.textContent = 'PII';
-              row.appendChild(badge);
-            }
-            row.appendChild(removeBtn);
-            listEl.appendChild(row);
-          });
-        }
-
-        const midDiv = document.createElement('div');
-        midDiv.className = 'dc-em-divider';
-        midDiv.style.margin = '6px 0 2px';
-        listEl.appendChild(midDiv);
+      if (activeCols.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'dc-em-empty';
+        empty.textContent = 'No columns selected. Pick fields on the left to add them.';
+        selectedScroll.appendChild(empty);
+        return;
       }
 
-      const catLabel = document.createElement('div');
-      catLabel.className = 'dc-em-section-label';
-      catLabel.textContent = q ? 'Matching fields' : 'All fields by category';
-      listEl.appendChild(catLabel);
+      activeCols.forEach((col, idx) => {
+        const meta = FIELD_BY_KEY.get(col.key);
+        if (!meta) return;
 
+        const row = document.createElement('div');
+        row.className = 'dc-em-selected-row';
+        row.draggable = true;
+        row.dataset.key = col.key;
+
+        row.addEventListener('dragstart', (e) => {
+          draggedKey = col.key;
+          row.style.opacity = '0.35';
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', col.key);
+          }
+        });
+        row.addEventListener('dragend', () => {
+          draggedKey = null;
+          row.style.opacity = '1';
+          row.classList.remove('is-drop');
+        });
+        row.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          row.classList.add('is-drop');
+        });
+        row.addEventListener('dragleave', (e) => {
+          if (!row.contains(e.relatedTarget)) {
+            row.classList.remove('is-drop');
+          }
+        });
+        row.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          row.classList.remove('is-drop');
+          const fromKey = draggedKey || e.dataTransfer?.getData('text/plain');
+          const toKey = col.key;
+          if (!fromKey || fromKey === toKey) return;
+
+          const fromIdx = exportConfig.columns.findIndex((c) => c.key === fromKey);
+          if (fromIdx === -1) return;
+
+          const [moved] = exportConfig.columns.splice(fromIdx, 1);
+          const toIdx = exportConfig.columns.findIndex((c) => c.key === toKey);
+          if (toIdx === -1) {
+            exportConfig.columns.push(moved);
+          } else {
+            exportConfig.columns.splice(toIdx, 0, moved);
+          }
+          await saveConfig();
+          renderSelectedPane();
+        });
+
+        const handle = document.createElement('span');
+        handle.className = 'dc-em-handle';
+        handle.textContent = '⋮⋮';
+
+        const num = document.createElement('span');
+        num.className = 'dc-em-index';
+        num.textContent = `${idx + 1}.`;
+
+        const label = document.createElement('span');
+        label.className = 'dc-em-row-label';
+        label.textContent = meta.label;
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'dc-em-remove';
+        removeBtn.textContent = '✕';
+        removeBtn.setAttribute('aria-label', `Remove ${meta.label}`);
+        removeBtn.addEventListener('click', async () => {
+          col.enabled = false;
+          await saveConfig();
+          renderAll();
+        });
+
+        row.append(handle, num, label, removeBtn);
+        selectedScroll.appendChild(row);
+      });
+      selectedScroll.scrollTop = prevScrollTop;
+    }
+
+    function renderCatalogPane() {
+      const prevScrollTop = catalogScroll.scrollTop;
+      catalogScroll.textContent = '';
+      const q = (searchInput.value || '').trim().toLowerCase();
+      const colByKey = new Map(exportConfig.columns.map((c) => [c.key, c]));
       let totalMatches = 0;
+      let hiddenEmptyMatches = 0;
+
+      const isScanning = activeFieldKeys === null && !showAllFields;
+      selectAllBtn.disabled = isScanning;
+      selectAllBtn.style.opacity = isScanning ? '0.45' : '1';
+      selectAllBtn.style.cursor = isScanning ? 'wait' : 'pointer';
+
+      const totalVisibleCatalog = FIELD_CATALOG.filter((f) => isFieldVisibleInCatalog(f)).length;
+      if (isScanning) {
+        leftLabel.textContent = 'Scanning active fields…';
+      } else if (showAllFields) {
+        leftLabel.textContent = `All fields (${FIELD_CATALOG.length})`;
+      } else if (activeFieldKeys && activeFieldKeys.size > 0) {
+        leftLabel.textContent = `Active fields (${totalVisibleCatalog})`;
+      } else {
+        leftLabel.textContent = `Available fields (${totalVisibleCatalog})`;
+      }
 
       for (const groupName of GROUP_ORDER) {
-        const groupFields = FIELD_CATALOG.filter((f) => {
+        const groupMatchesSearch = FIELD_CATALOG.filter((f) => {
           if (f.group !== groupName) return false;
           if (!q) return true;
           return (
@@ -890,15 +1039,17 @@
             f.group.toLowerCase().includes(q)
           );
         });
+        const groupFields = groupMatchesSearch.filter((f) => isFieldVisibleInCatalog(f));
+        hiddenEmptyMatches += groupMatchesSearch.length - groupFields.length;
         if (groupFields.length === 0) continue;
         totalMatches += groupFields.length;
 
         const isOpen = Boolean(q) || expandedGroups.has(groupName);
         const isPiiGroup = groupName === 'PII Fields';
-        const selectedInGroup = groupFields.filter((f) => {
-          const c = colByKey.get(f.key);
-          return c?.enabled && !(exportConfig.disablePii && f.pii);
-        }).length;
+        const selectedInGroup = groupFields.filter((f) => !f.pii && colByKey.get(f.key)?.enabled).length;
+
+        const groupRow = document.createElement('div');
+        groupRow.className = 'dc-em-group-row';
 
         const groupBtn = document.createElement('button');
         groupBtn.type = 'button';
@@ -914,10 +1065,10 @@
         gCount.textContent = `${selectedInGroup}/${groupFields.length}`;
         leftWrap.append(gTitle, gCount);
 
-        if (isPiiGroup && exportConfig.disablePii) {
+        if (isPiiGroup) {
           const lockTag = document.createElement('span');
           lockTag.className = 'dc-em-tag pii';
-          lockTag.textContent = 'Locked';
+          lockTag.textContent = '🔒 Locked';
           leftWrap.appendChild(lockTag);
         }
 
@@ -929,15 +1080,37 @@
         groupBtn.addEventListener('click', () => {
           if (expandedGroups.has(groupName)) expandedGroups.delete(groupName);
           else expandedGroups.add(groupName);
-          renderList();
+          renderCatalogPane();
         });
-        listEl.appendChild(groupBtn);
+        groupRow.appendChild(groupBtn);
+
+        if (!isPiiGroup) {
+          const groupToggleBtn = document.createElement('button');
+          groupToggleBtn.type = 'button';
+          groupToggleBtn.className = 'dc-em-mini-btn';
+          const allSelected = selectedInGroup === groupFields.length;
+          groupToggleBtn.textContent = allSelected ? 'Clear' : '+ All';
+          groupToggleBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            for (const f of groupFields) {
+              const c = colByKey.get(f.key);
+              if (c) c.enabled = !allSelected;
+            }
+            await saveConfig();
+            renderAll();
+          });
+          groupRow.appendChild(groupToggleBtn);
+        }
+
+        catalogScroll.appendChild(groupRow);
 
         if (isOpen) {
           for (const meta of groupFields) {
             const col = colByKey.get(meta.key);
             if (!col) continue;
-            const lockedPii = exportConfig.disablePii && meta.pii;
+            const lockedPii = Boolean(meta.pii);
+            const isEmptyInView =
+              !lockedPii && activeFieldKeys && activeFieldKeys.size > 0 && !activeFieldKeys.has(meta.key);
 
             const row = document.createElement('label');
             row.className = lockedPii ? 'dc-em-field-row locked' : 'dc-em-field-row';
@@ -948,21 +1121,31 @@
             cb.disabled = lockedPii;
             cb.style.cursor = lockedPii ? 'not-allowed' : 'pointer';
             cb.addEventListener('change', async () => {
+              if (lockedPii) return;
               col.enabled = cb.checked;
               await saveConfig();
-              renderList();
+              renderAll();
             });
 
             const label = document.createElement('span');
             label.className = 'dc-em-row-label';
             label.textContent = meta.label;
 
-            const keyHint = document.createElement('span');
-            keyHint.className = 'dc-em-field-key';
-            keyHint.textContent = meta.key;
+            row.append(cb, label);
 
-            row.append(cb, label, keyHint);
-            listEl.appendChild(row);
+            if (isEmptyInView) {
+              const emptyTag = document.createElement('span');
+              emptyTag.className = 'dc-em-tag empty';
+              emptyTag.textContent = 'empty';
+              row.appendChild(emptyTag);
+            } else {
+              const keyHint = document.createElement('span');
+              keyHint.className = 'dc-em-field-key';
+              keyHint.textContent = meta.key;
+              row.appendChild(keyHint);
+            }
+
+            catalogScroll.appendChild(row);
           }
         }
       }
@@ -970,10 +1153,31 @@
       if (q && totalMatches === 0) {
         const noMatch = document.createElement('div');
         noMatch.className = 'dc-em-empty';
-        noMatch.textContent = `No fields matching "${searchInput.value.trim()}".`;
-        listEl.appendChild(noMatch);
+        if (!showAllFields && hiddenEmptyMatches > 0) {
+          noMatch.textContent = `No active fields matching "${searchInput.value.trim()}" (${hiddenEmptyMatches} hidden empty). `;
+          const revealBtn = document.createElement('button');
+          revealBtn.type = 'button';
+          revealBtn.className = 'dc-em-mini-btn';
+          revealBtn.textContent = 'Show all fields';
+          revealBtn.addEventListener('click', () => {
+            showAllFields = true;
+            showAllBtn.classList.add('active');
+            showAllBtn.setAttribute('aria-pressed', 'true');
+            showAllBtn.textContent = 'Active only';
+            renderCatalogPane();
+          });
+          noMatch.appendChild(revealBtn);
+        } else {
+          noMatch.textContent = `No fields matching "${searchInput.value.trim()}".`;
+        }
+        catalogScroll.appendChild(noMatch);
       }
+      catalogScroll.scrollTop = prevScrollTop;
+    }
 
+    function renderAll() {
+      renderCatalogPane();
+      renderSelectedPane();
       updateFooterCount();
     }
 
@@ -989,12 +1193,11 @@
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
     resetBtn.className = 'dc-em-ghost-btn';
-    resetBtn.textContent = 'Reset';
+    resetBtn.textContent = 'Reset defaults';
     resetBtn.addEventListener('click', async () => {
       exportConfig = getDefaultConfig();
       await saveConfig();
-      piiToggle.checked = exportConfig.disablePii;
-      renderList();
+      renderAll();
     });
 
     const goBtn = document.createElement('button');
@@ -1008,7 +1211,7 @@
 
     function updateFooterCount() {
       const n = getActiveColumns().length;
-      countLabel.textContent = `${n} field${n === 1 ? '' : 's'} selected`;
+      countLabel.textContent = `${n} field${n === 1 ? '' : 's'} selected · saved`;
     }
 
     const onEsc = (e) => {
@@ -1018,9 +1221,13 @@
       }
     };
     const cleanup = () => {
+      modalAlive = false;
+      activeModalCleanup = null;
       document.removeEventListener('keydown', onEsc, true);
-      closeModal();
+      const existing = document.getElementById(EXPORT_MENU_ID);
+      if (existing) existing.remove();
     };
+    activeModalCleanup = cleanup;
 
     backdrop.addEventListener('mousedown', (e) => {
       if (e.target === backdrop) cleanup();
@@ -1029,15 +1236,74 @@
 
     footerActions.append(resetBtn, goBtn);
     footer.append(countLabel, footerActions);
-    modal.append(listEl, footer);
+    modal.append(footer);
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
-    renderList();
+    renderAll();
     searchInput.focus();
+
+    chrome.runtime
+      .sendMessage({ type: 'DC_DETECT_ACTIVE_FIELDS' })
+      .then((res) => {
+        if (!modalAlive) return;
+        const keys = Array.isArray(res?.result?.activeFields) ? res.result.activeFields : [];
+        activeFieldKeys = new Set(keys);
+        renderCatalogPane();
+      })
+      .catch(() => {
+        if (!modalAlive) return;
+        activeFieldKeys = new Set();
+        renderCatalogPane();
+      });
+  }
+
+  function findClearAllReference() {
+    const candidates = document.querySelectorAll('button, a, [role="button"]');
+    for (const el of candidates) {
+      if ((el.textContent || '').trim() === 'Clear All') {
+        return el.querySelector('.drc-chip__content') || el;
+      }
+    }
+    return document.querySelector('button.drc-chip--basic .drc-chip__content, button.drc-chip--basic');
+  }
+
+  function applyClearAllTypography(btn, dropBtn) {
+    const refEl = findClearAllReference();
+    const refStyle = refEl ? window.getComputedStyle(refEl) : null;
+    const bodyFont = window.getComputedStyle(document.body).fontFamily;
+    const fontFamily = refStyle?.fontFamily || bodyFont || "Roboto, 'Helvetica Neue', sans-serif";
+    const fontSize = refStyle?.fontSize || '14px';
+    const fontWeight = refStyle?.fontWeight || '500';
+    const letterSpacing = refStyle?.letterSpacing || 'normal';
+    const color = refStyle?.color || 'var(--color-primary-text, #FCFCFC)';
+
+    btn.style.setProperty('font-family', fontFamily, 'important');
+    btn.style.setProperty('font-size', fontSize, 'important');
+    btn.style.setProperty('font-weight', fontWeight, 'important');
+    btn.style.setProperty('letter-spacing', letterSpacing, 'important');
+    btn.style.setProperty('color', color, 'important');
+    btn.style.setProperty('border-radius', '0', 'important');
+
+    dropBtn.style.setProperty('font-family', fontFamily, 'important');
+    dropBtn.style.setProperty('font-size', fontSize, 'important');
+    dropBtn.style.setProperty('font-weight', fontWeight, 'important');
+    dropBtn.style.setProperty('color', color, 'important');
+    dropBtn.style.setProperty('border-radius', '0', 'important');
+    return Boolean(refEl);
   }
 
   function ensureExportButton() {
-    if (document.getElementById(EXPORT_GROUP_ID)) return;
+    const existingGroup = document.getElementById(EXPORT_GROUP_ID);
+    if (existingGroup) {
+      if (existingGroup.dataset.dcSyncedFont !== '1') {
+        const existingBtn = document.getElementById(EXPORT_BTN_ID);
+        const existingDrop = existingGroup.querySelector('button[aria-label="Configure export fields"]');
+        if (existingBtn && existingDrop && applyClearAllTypography(existingBtn, existingDrop)) {
+          existingGroup.dataset.dcSyncedFont = '1';
+        }
+      }
+      return;
+    }
     const anchor = findLeadsHeaderAnchor();
     if (!anchor || !anchor.parentElement) return;
 
@@ -1058,17 +1324,13 @@
     const btn = document.createElement('button');
     btn.id = EXPORT_BTN_ID;
     btn.type = 'button';
-    btn.textContent = 'Export Lead IDs';
-    btn.title = 'Export all filtered leads using your selected columns';
+    btn.textContent = 'Export';
+    btn.title = 'Export all filtered records using your selected columns';
     Object.assign(btn.style, {
       height: '36px',
       padding: '8px 12px',
       border: 'none',
       background: 'transparent',
-      color: 'var(--color-primary-text, #FCFCFC)',
-      fontFamily: "Roboto, 'Helvetica Neue', sans-serif",
-      fontSize: '13px',
-      fontWeight: '600',
       cursor: 'pointer',
       lineHeight: '1',
       whiteSpace: 'nowrap',
@@ -1082,23 +1344,23 @@
     dropBtn.type = 'button';
     dropBtn.textContent = '▾';
     dropBtn.setAttribute('aria-label', 'Configure export fields');
-    dropBtn.title = 'Choose & reorder export fields (PII controls)';
+    dropBtn.title = 'Choose & reorder export fields';
     Object.assign(dropBtn.style, {
       height: '36px',
       padding: '8px 8px',
       border: 'none',
       borderLeft: '1px solid transparent',
       background: 'transparent',
-      color: 'var(--color-primary-text, #FCFCFC)',
-      fontFamily: "Roboto, 'Helvetica Neue', sans-serif",
-      fontSize: '12px',
-      fontWeight: '600',
       cursor: 'pointer',
       lineHeight: '1',
       display: 'inline-flex',
       alignItems: 'center',
       transition: 'background-color 140ms ease, border-color 140ms ease'
     });
+
+    if (applyClearAllTypography(btn, dropBtn)) {
+      group.dataset.dcSyncedFont = '1';
+    }
 
     group.addEventListener('mouseenter', () => {
       group.style.background = 'var(--color-background-surface, #2A2C32)';
