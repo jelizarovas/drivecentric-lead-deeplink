@@ -19,6 +19,9 @@ export async function executeDriveCentricRequest(request) {
   const collectAllLeads = request?.action === 'collect-all-leads';
   const detectActiveFields = request?.action === 'detect-active-fields';
   const exportPagesBatch = request?.action === 'export-pages-batch';
+  const getPipelineFilters = request?.action === 'get-pipeline-filters';
+  const applyPipelineFilters = request?.action === 'apply-pipeline-filters';
+  const setStageExclusions = request?.action === 'set-stage-exclusions';
   if (
     !capture &&
     !open &&
@@ -27,7 +30,10 @@ export async function executeDriveCentricRequest(request) {
     !listVisibleLeads &&
     !collectAllLeads &&
     !detectActiveFields &&
-    !exportPagesBatch
+    !exportPagesBatch &&
+    !getPipelineFilters &&
+    !applyPipelineFilters &&
+    !setStageExclusions
   ) {
     return { status: 'invalid-request' };
   }
@@ -120,6 +126,581 @@ export async function executeDriveCentricRequest(request) {
 
     if (getStoreIdOnly) {
       return { status: 'ready', activeStoreId };
+    }
+
+    if (getPipelineFilters || applyPipelineFilters || setStageExclusions) {
+      let leadsDataSvc = null;
+      for (const testability of testabilities) {
+        const records = testability?._destroyRef?.records;
+        if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
+        for (const record of records.values()) {
+          const svc = record?.value;
+          if (
+            svc &&
+            typeof svc === 'object' &&
+            typeof svc.getData === 'function' &&
+            typeof svc.smartListService?.getSmartListDetails === 'function' &&
+            svc.currentSmartListService &&
+            svc.store
+          ) {
+            leadsDataSvc = svc;
+            break;
+          }
+        }
+        if (leadsDataSvc) break;
+      }
+
+      if (!leadsDataSvc) {
+        return { status: 'unavailable', detail: 'Open the Leads Smart List to use filter presets.' };
+      }
+
+      const STAGE_EXCL_SYM = Symbol.for('dcLeadDeeplinkStageExclusionsV1');
+      const STAGE_PAGER_SYM = Symbol.for('dcLeadDeeplinkStagePagerV1');
+      const ORIG_DETAILS_SYM = Symbol.for('dcLeadDeeplinkOrigGetSmartListDetailsV1');
+      const OBS_CTOR_SYM = Symbol.for('dcLeadDeeplinkObsCtorV1');
+      const EXPORT_RAW_COUNTS_SYM = Symbol.for('dcLeadDeeplinkExportRawCountsV1');
+      const BYPASS_PAGER_ONCE_SYM = Symbol.for('dcLeadDeeplinkBypassPagerOnceV1');
+      const KNOWN_STAGE_KEYS = new Set([
+        'lead',
+        'engaged',
+        'snoozed',
+        'visit',
+        'appraisal',
+        'proposal',
+        'sold',
+        'delivered',
+        'dead',
+        'none'
+      ]);
+
+      const normalizeExcludedStages = (raw) => {
+        const set = new Set();
+        const addIfKnown = (s) => {
+          const key = typeof s === 'string' ? s.trim().toLowerCase() : '';
+          if (key && KNOWN_STAGE_KEYS.has(key)) set.add(key);
+        };
+        if (Array.isArray(raw)) {
+          for (const s of raw) addIfKnown(s);
+          return Array.from(set);
+        }
+        if (raw && typeof raw === 'object') {
+          if (Array.isArray(raw.excludedStages)) {
+            for (const s of raw.excludedStages) addIfKnown(s);
+          }
+          // Legacy boolean flags compatibility
+          if (raw.dead) set.add('dead');
+          if (raw.delivered) {
+            set.add('delivered');
+            set.add('sold');
+          }
+          if (raw.snoozed) set.add('snoozed');
+        }
+        return Array.from(set);
+      };
+
+      const classifyLeadStage = (item) => {
+        if (!item || typeof item !== 'object') return 'none';
+        const raw = String(item.currentStageName || '').trim().toLowerCase();
+        if (!raw || raw === 'none' || raw === 'no stage' || raw === 'undefined' || raw === 'not defined') {
+          return item.isSnoozed === true ? 'snoozed' : 'none';
+        }
+        if (raw === 'snoozing' || raw === 'snoozed') return 'snoozed';
+        return raw;
+      };
+
+      const shouldExcludeLeadItem = (item, excludedSet) => {
+        if (!item || typeof item !== 'object' || !excludedSet || excludedSet.size === 0) return false;
+        if (item.isSnoozed === true && excludedSet.has('snoozed')) return true;
+        const stage = classifyLeadStage(item);
+        return excludedSet.has(stage);
+      };
+
+      const STAGE_COUNT_PREFIX_ID = 'dc-stage-count-prefix';
+
+      const updateStageCountPrefix = (matchedCount, exhausted) => {
+        const existing = document.getElementById(STAGE_COUNT_PREFIX_ID);
+        if (matchedCount === null || matchedCount === undefined) {
+          if (existing) existing.remove();
+          return;
+        }
+        const counterWrap = document.querySelector('.table-header__counter');
+        if (!counterWrap) return;
+        const prefixText = `${Number(matchedCount).toLocaleString()}${exhausted ? '' : '+'} / `;
+        if (existing && existing.parentElement === counterWrap) {
+          existing.textContent = prefixText;
+          return;
+        }
+        if (existing) existing.remove();
+        const prefixEl = document.createElement('span');
+        prefixEl.id = STAGE_COUNT_PREFIX_ID;
+        prefixEl.textContent = prefixText;
+        counterWrap.insertBefore(prefixEl, counterWrap.firstChild);
+      };
+
+      const installStageFilterHook = (svc, excl) => {
+        const excludedStages = normalizeExcludedStages(excl);
+        window[STAGE_EXCL_SYM] = excludedStages;
+        window[STAGE_PAGER_SYM] = null;
+        if (excludedStages.length === 0) {
+          updateStageCountPrefix(null, true);
+        }
+        const sls = svc.smartListService;
+        if (!sls || typeof sls.getSmartListDetails !== 'function') return excludedStages;
+
+        if (!sls[ORIG_DETAILS_SYM]) {
+          sls[ORIG_DETAILS_SYM] = sls.getSmartListDetails;
+          sls.getSmartListDetails = function (...args) {
+            // Bypass pager for internal field-detection sampling so it never disturbs live scroll state.
+            if (window[BYPASS_PAGER_ONCE_SYM]) {
+              window[BYPASS_PAGER_ONCE_SYM] = false;
+              return sls[ORIG_DETAILS_SYM].apply(this, args);
+            }
+
+            const activeExcluded = window[STAGE_EXCL_SYM];
+            if (!Array.isArray(activeExcluded) || activeExcluded.length === 0) {
+              updateStageCountPrefix(null, true);
+              return sls[ORIG_DETAILS_SYM].apply(this, args);
+            }
+
+            const excludedSet = new Set(activeExcluded);
+            const requestedPage = typeof args[4] === 'number' ? args[4] : 1;
+            const requestedSize = typeof args[5] === 'number' && args[5] > 0 ? args[5] : 30;
+            const isExportBatch = requestedSize >= 200;
+
+            // Fast path for CSV export batches (already fetching 500/page): filter directly and record raw count.
+            if (isExportBatch) {
+              const obs = sls[ORIG_DETAILS_SYM].apply(this, args);
+              if (!obs || typeof obs.subscribe !== 'function' || typeof obs.constructor !== 'function') {
+                return obs;
+              }
+              sls[OBS_CTOR_SYM] = obs.constructor;
+              const ObservableCtor = obs.constructor;
+              return new ObservableCtor((subscriber) => {
+                const sub = obs.subscribe({
+                  next: (res) => {
+                    if (res && Array.isArray(res.items)) {
+                      const rawCounts = window[EXPORT_RAW_COUNTS_SYM];
+                      if (rawCounts instanceof Map) {
+                        rawCounts.set(requestedPage, res.items.length);
+                      }
+                      const filtered = res.items.filter((item) => !shouldExcludeLeadItem(item, excludedSet));
+                      subscriber.next({ ...res, items: filtered });
+                    } else {
+                      subscriber.next(res);
+                    }
+                  },
+                  error: (err) => subscriber.error(err),
+                  complete: () => subscriber.complete()
+                });
+                return () => {
+                  if (sub && typeof sub.unsubscribe === 'function') sub.unsubscribe();
+                };
+              });
+            }
+
+            // Live table path: fetch 200-item server pages and backfill until we have a full scrollable page.
+            const self = this;
+            const fetchSize = 200;
+            const targetSize = Math.max(requestedSize, 40);
+            let queryKey = '';
+            try {
+              queryKey = JSON.stringify([args[0], args[1], args[2], args[3], activeExcluded]);
+            } catch {
+              queryKey = String(args[1] || '') + '|' + activeExcluded.join(',');
+            }
+
+            let ObservableCtor = sls[OBS_CTOR_SYM];
+            if (typeof ObservableCtor !== 'function') {
+              const probeObs = sls[ORIG_DETAILS_SYM].apply(self, [
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                1,
+                1
+              ]);
+              ObservableCtor = probeObs?.constructor;
+              if (typeof ObservableCtor === 'function') {
+                sls[OBS_CTOR_SYM] = ObservableCtor;
+              }
+            }
+            if (typeof ObservableCtor !== 'function') {
+              return sls[ORIG_DETAILS_SYM].apply(self, args);
+            }
+
+            return new ObservableCtor((subscriber) => {
+              let cancelled = false;
+              let emitted = false;
+              const activeSubs = new Set();
+
+              const now = Date.now();
+              let pager = window[STAGE_PAGER_SYM];
+              const isExpired = pager && now - pager.createdAt > 5 * 60 * 1000;
+              const isFreshStart =
+                !pager ||
+                isExpired ||
+                pager.key !== queryKey ||
+                (pager.firstPage !== null && requestedPage <= pager.firstPage);
+
+              if (isFreshStart) {
+                pager = {
+                  key: queryKey,
+                  firstPage: requestedPage,
+                  nextServerPage: 1,
+                  leftover: [],
+                  pages: new Map(),
+                  matchedTotal: 0,
+                  exhausted: false,
+                  templateMeta: null,
+                  createdAt: now
+                };
+                window[STAGE_PAGER_SYM] = pager;
+              }
+
+              // Idempotent return if the same page is requested again (e.g. retry, carousel, or 0/1 probe).
+              if (pager.pages.has(requestedPage)) {
+                const cachedItems = pager.pages.get(requestedPage);
+                emitted = true;
+                updateStageCountPrefix(pager.matchedTotal, pager.exhausted);
+                const base = pager.templateMeta
+                  ? { ...pager.templateMeta, items: cachedItems }
+                  : { items: cachedItems };
+                subscriber.next(base);
+                subscriber.complete();
+                return () => {
+                  cancelled = true;
+                };
+              }
+
+              const collected = [];
+              while (pager.leftover.length > 0 && collected.length < targetSize) {
+                collected.push(pager.leftover.shift());
+              }
+
+              const rollbackUnemitted = () => {
+                if (!emitted && collected.length > 0 && window[STAGE_PAGER_SYM] === pager) {
+                  pager.leftover.unshift(...collected);
+                  collected.length = 0;
+                }
+              };
+
+              const emitCollected = () => {
+                if (cancelled || emitted) return;
+                emitted = true;
+                pager.pages.set(requestedPage, collected);
+                updateStageCountPrefix(pager.matchedTotal, pager.exhausted);
+                const base = pager.templateMeta
+                  ? { ...pager.templateMeta, items: collected }
+                  : { items: collected };
+                subscriber.next(base);
+                subscriber.complete();
+              };
+
+              if (collected.length >= targetSize || pager.exhausted) {
+                emitCollected();
+                return () => {
+                  cancelled = true;
+                };
+              }
+
+              let rounds = 0;
+              const maxRounds = 12;
+
+              const fetchNextServerPage = () => {
+                if (cancelled || emitted) return;
+                if (collected.length >= targetSize || pager.exhausted || rounds >= maxRounds) {
+                  emitCollected();
+                  return;
+                }
+                rounds += 1;
+                const serverPage = pager.nextServerPage;
+
+                const pageArgs = [...args];
+                pageArgs[4] = serverPage;
+                pageArgs[5] = fetchSize;
+
+                const obs = sls[ORIG_DETAILS_SYM].apply(self, pageArgs);
+                if (!obs || typeof obs.subscribe !== 'function') {
+                  pager.exhausted = true;
+                  emitCollected();
+                  return;
+                }
+
+                let gotResponse = false;
+                const sub = obs.subscribe({
+                  next: (res) => {
+                    if (cancelled || gotResponse) return;
+                    gotResponse = true;
+                    // Commit cursor advancement ONLY after a successful response.
+                    pager.nextServerPage = serverPage + 1;
+                    if (res && typeof res === 'object' && !Array.isArray(res)) {
+                      const { items: _dropItems, ...metaOnly } = res;
+                      pager.templateMeta = metaOnly;
+                    }
+                    const rawItems = Array.isArray(res?.items) ? res.items : [];
+                    if (rawItems.length < fetchSize) {
+                      pager.exhausted = true;
+                    }
+                    const matching = rawItems.filter((item) => !shouldExcludeLeadItem(item, excludedSet));
+                    pager.matchedTotal += matching.length;
+                    for (const item of matching) {
+                      if (collected.length < targetSize) {
+                        collected.push(item);
+                      } else {
+                        pager.leftover.push(item);
+                      }
+                    }
+                    fetchNextServerPage();
+                  },
+                  error: (err) => {
+                    if (cancelled) return;
+                    // On rate-limit/server error after already collecting rows, emit what we have without losing cursor.
+                    if (collected.length > 0 && (err?.status === 429 || err?.status === 503)) {
+                      emitCollected();
+                      return;
+                    }
+                    rollbackUnemitted();
+                    subscriber.error(err);
+                  },
+                  complete: () => {
+                    if (!cancelled && !gotResponse) {
+                      pager.exhausted = true;
+                      emitCollected();
+                    }
+                  }
+                });
+                if (sub) activeSubs.add(sub);
+              };
+
+              fetchNextServerPage();
+
+              return () => {
+                cancelled = true;
+                rollbackUnemitted();
+                for (const s of activeSubs) {
+                  if (s && typeof s.unsubscribe === 'function') s.unsubscribe();
+                }
+                activeSubs.clear();
+              };
+            });
+          };
+        }
+        return excludedStages;
+      };
+
+      const formatLocalIsoOffset = (date) => {
+        const pad = (n) => String(n).padStart(2, '0');
+        const offsetMin = -date.getTimezoneOffset();
+        const sign = offsetMin >= 0 ? '+' : '-';
+        const absMin = Math.abs(offsetMin);
+        const oh = pad(Math.floor(absMin / 60));
+        const om = pad(absMin % 60);
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${sign}${oh}:${om}`;
+      };
+
+      const buildRollingDateFilter = (mode) => {
+        if (!mode || mode === 'keep') return null;
+        if (mode === 'clear') return undefined;
+        const now = new Date();
+        const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0);
+        let start;
+        let identifier = 'custom';
+        let displayName = '';
+
+        if (mode === 'today') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+          identifier = 'today';
+          displayName = 'Today';
+        } else if (mode === 'last-7d') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7, 0, 0, 0);
+          displayName = 'Last 7 Days';
+        } else if (mode === 'last-30d') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 30, 0, 0, 0);
+          displayName = 'Last 30 Days';
+        } else if (mode === 'last-90d') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 90, 0, 0, 0);
+          displayName = 'Last 90 Days';
+        } else if (mode === 'last-6m') {
+          start = new Date(now.getFullYear(), now.getMonth() - 6, now.getDate(), 0, 0, 0);
+          displayName = 'Last 6 Months';
+        } else if (mode === 'this-month') {
+          start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+          identifier = 'this month';
+          displayName = 'This Month';
+        } else if (mode === 'last-month') {
+          start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
+          const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+          return {
+            dateFrom: formatLocalIsoOffset(start),
+            dateTo: formatLocalIsoOffset(lastMonthEnd),
+            identifier: 'last month',
+            displayName: 'Last Month'
+          };
+        } else {
+          return null;
+        }
+
+        return {
+          dateFrom: formatLocalIsoOffset(start),
+          dateTo: formatLocalIsoOffset(end),
+          identifier,
+          displayName
+        };
+      };
+
+      const readCurrentStoreFilters = () =>
+        new Promise((resolve) => {
+          if (typeof leadsDataSvc.store?.subscribe !== 'function') {
+            resolve(null);
+            return;
+          }
+          let settled = false;
+          let sub;
+          const timer = window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              sub?.unsubscribe?.();
+              resolve(null);
+            }
+          }, 3000);
+          sub = leadsDataSvc.store.subscribe((st) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            sub?.unsubscribe?.();
+            resolve(st?.pipelineViewFilters?.appliedFilters || null);
+          });
+          if (settled) sub?.unsubscribe?.();
+        });
+
+      if (getPipelineFilters) {
+        const applied = await readCurrentStoreFilters();
+        const safeFilters = applied?.filters ? JSON.parse(JSON.stringify(applied.filters)) : null;
+        const safeActiveFilters = Array.isArray(applied?.activeFilters)
+          ? JSON.parse(JSON.stringify(applied.activeFilters))
+          : [];
+        return {
+          status: 'ready',
+          filters: safeFilters,
+          activeFilters: safeActiveFilters,
+          excludedStages: normalizeExcludedStages(window[STAGE_EXCL_SYM])
+        };
+      }
+
+      const triggerLeadsTableReload = () => {
+        let triggered = false;
+        for (const testability of testabilities) {
+          const records = testability?._destroyRef?.records;
+          if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
+          for (const record of records.values()) {
+            const val = record?.value;
+            if (!val || typeof val !== 'object') continue;
+            // DriveCentric TableRefreshService: refreshTable() -> refreshSubject$.next() -> tableService.reloadPage() + scrollToTop()
+            if (typeof val.refreshTable === 'function' && val.refresh$ && val.reload$) {
+              val.refreshTable();
+              triggered = true;
+              break;
+            }
+            if (val.refreshSubject$ && typeof val.refreshSubject$.next === 'function' && val.reload$) {
+              val.refreshSubject$.next();
+              triggered = true;
+              break;
+            }
+          }
+          if (triggered) break;
+        }
+        if (!triggered && typeof leadsDataSvc.store?.dispatch === 'function') {
+          leadsDataSvc.store.dispatch({
+            type: '[PipelineView Applied Filters] Filters has changed event'
+          });
+        }
+        return triggered;
+      };
+
+      if (setStageExclusions) {
+        const excludedStages = installStageFilterHook(
+          leadsDataSvc,
+          request?.excludedStages ?? request?.stageExclusions
+        );
+        if (request?.refresh !== false) {
+          triggerLeadsTableReload();
+        }
+        return { status: 'ready', excludedStages };
+      }
+
+      if (applyPipelineFilters) {
+        if (request?.excludedStages !== undefined || request?.stageExclusions !== undefined) {
+          installStageFilterHook(leadsDataSvc, request?.excludedStages ?? request?.stageExclusions);
+        }
+
+        const dispatch = (action) => {
+          if (typeof leadsDataSvc.store?.dispatch === 'function') {
+            leadsDataSvc.store.dispatch(action);
+          }
+        };
+
+        const rollingDateObj = buildRollingDateFilter(request?.rollingDate);
+
+        if (request?.dateOnly) {
+          if (request?.rollingDate === 'clear') {
+            dispatch({ type: '[PipelineView Applied Filters] Clear Date filter' });
+          } else if (rollingDateObj) {
+            dispatch({ type: '[PipelineView Applied Filters] Set Date filter', date: rollingDateObj });
+          }
+          return { status: 'ready', dateOnly: true };
+        }
+
+        dispatch({ type: '[PipelineView Applied Filters] Clear Filters' });
+
+        const f = request?.filters && typeof request.filters === 'object' ? request.filters : {};
+        const arrayDispatchMap = [
+          ['stores', '[PipelineView Applied Filters] Set store filters'],
+          ['users', '[PipelineView Applied Filters] Set user filter'],
+          ['teams', '[PipelineView Applied Filters] Set teams filter'],
+          ['sources', '[PipelineView Applied Filters] Set Sources filter'],
+          ['makes', '[PipelineView Applied Filters] Set Makes filter'],
+          ['models', '[PipelineView Applied Filters] Set Models filter'],
+          ['vehicleStatuses', '[PipelineView Applied Filters] Set Vehicle Statuses filter'],
+          ['years', '[PipelineView Applied Filters] Set Years filter'],
+          ['tags', '[PipelineView Applied Filters] Set Tags filter'],
+          ['customerTags', '[PipelineView Applied Filters] Set Customer Tags filter'],
+          ['mileages', '[PipelineView Applied Filters] Set Mileages filter'],
+          ['appointmentType', '[PipelineView Applied Filters] Set Appointment Type filter'],
+          ['appointmentStatus', '[PipelineView Applied Filters] Set Appointment Status filter']
+        ];
+
+        let appliedCount = 0;
+        for (const [key, actionType] of arrayDispatchMap) {
+          if (Array.isArray(f[key]) && f[key].length > 0) {
+            dispatch({ type: actionType, [key]: f[key] });
+            appliedCount += 1;
+          }
+        }
+
+        if (f.appointmentConfirmationStatus) {
+          dispatch({
+            type: '[PipelineView Applied Filters] Set Appointment Confirmation Status filter',
+            appointmentConfirmationStatus: f.appointmentConfirmationStatus
+          });
+          appliedCount += 1;
+        }
+
+        if (request?.rollingDate === 'clear') {
+          // leave date cleared
+        } else if (rollingDateObj) {
+          dispatch({ type: '[PipelineView Applied Filters] Set Date filter', date: rollingDateObj });
+          appliedCount += 1;
+        } else if (f.date && typeof f.date === 'object') {
+          dispatch({ type: '[PipelineView Applied Filters] Set Date filter', date: f.date });
+          appliedCount += 1;
+        }
+
+        if (appliedCount === 0) {
+          triggerLeadsTableReload();
+        }
+
+        return { status: 'ready', appliedCount };
+      }
     }
 
     if (listVisibleLeads || collectAllLeads || detectActiveFields || exportPagesBatch) {
@@ -563,11 +1144,20 @@ export async function executeDriveCentricRequest(request) {
           if (typeof originalPageSize === 'number') {
             activeSvc.pageSize = sizeToUse;
           }
+          const bypassSym = Symbol.for('dcLeadDeeplinkBypassPagerOnceV1');
           try {
             obs = activeSvc.getData(page, originalSort);
           } finally {
             if (typeof originalPageSize === 'number') {
               activeSvc.pageSize = originalPageSize;
+            }
+          }
+          if (sampleOnly) {
+            window[bypassSym] = true;
+            try {
+              return await firstObservableValue(obs);
+            } finally {
+              window[bypassSym] = false;
             }
           }
           return firstObservableValue(obs);
@@ -624,7 +1214,17 @@ export async function executeDriveCentricRequest(request) {
             }
           };
 
-          const settled = await Promise.all(reqPages.map((p) => fetchOne(p)));
+          const exportRawCountsSym = Symbol.for('dcLeadDeeplinkExportRawCountsV1');
+          const rawCountsMap = new Map();
+          window[exportRawCountsSym] = rawCountsMap;
+          let settled;
+          try {
+            settled = await Promise.all(reqPages.map((p) => fetchOne(p)));
+          } finally {
+            if (window[exportRawCountsSym] === rawCountsMap) {
+              delete window[exportRawCountsSym];
+            }
+          }
           const compactRows = [];
           const pageCounts = {};
           const failedPages = [];
@@ -643,7 +1243,10 @@ export async function executeDriveCentricRequest(request) {
               if (apiTotal > 0) resolvedTargetTotal = apiTotal;
             }
             const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
-            pageCounts[outcome.page] = items.length;
+            // Use raw pre-stage-filter server count so pages with 0 matching stages never truncate export.
+            pageCounts[outcome.page] = rawCountsMap.has(outcome.page)
+              ? rawCountsMap.get(outcome.page)
+              : items.length;
             for (const item of items) {
               const row = toCompactRow(item);
               if (row) compactRows.push(row);

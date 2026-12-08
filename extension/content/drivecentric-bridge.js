@@ -5,13 +5,21 @@
   const EXPORT_GROUP_ID = 'dc-export-lead-ids-group';
   const EXPORT_BTN_ID = 'dc-export-lead-ids-btn';
   const EXPORT_MENU_ID = 'dc-export-fields-menu';
+  const PRESETS_BTN_ID = 'dc-presets-btn';
+  const PRESETS_MODAL_ID = 'dc-presets-modal';
+  const PRESETS_POPOVER_ID = 'dc-presets-popover';
+  const STAGE_PILL_ID = 'dc-stage-filter-pill';
+  const STAGE_POPOVER_ID = 'dc-stage-filter-popover';
+  const ADD_FILTER_STAGE_ITEM_ID = 'dc-add-filter-stage-item';
   const STORAGE_KEY = 'dcExportFieldConfigV3';
   const LEGACY_STORAGE_KEY = 'dcExportFieldConfigV2';
+  const PRESETS_STORAGE_KEY = 'dcFilterPresetsV1';
+  const STAGE_EXCLUSIONS_STORAGE_KEY = 'dcStageExclusionsV1';
   const BRIDGE_VERSION = (() => {
     try {
-      return chrome.runtime?.getManifest?.()?.version || '0.1.9';
+      return chrome.runtime?.getManifest?.()?.version || '0.2.0';
     } catch {
-      return '0.1.9';
+      return '0.2.0';
     }
   })();
   const BRIDGE_INSTANCE_ID = `${BRIDGE_VERSION}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -218,10 +226,63 @@
     return { columns: cols };
   }
 
+  const LEAD_STAGES = [
+    { key: 'lead', label: 'Lead' },
+    { key: 'engaged', label: 'Engaged' },
+    { key: 'snoozed', label: 'Snoozed' },
+    { key: 'visit', label: 'Visit' },
+    { key: 'appraisal', label: 'Appraisal' },
+    { key: 'proposal', label: 'Proposal' },
+    { key: 'sold', label: 'Sold' },
+    { key: 'delivered', label: 'Delivered' },
+    { key: 'dead', label: 'Dead' },
+    { key: 'none', label: 'No Stage' }
+  ];
+  const LEAD_STAGE_KEYS = new Set(LEAD_STAGES.map((s) => s.key));
+  const ACTIVE_ONLY_EXCLUDED = ['dead', 'delivered', 'sold', 'snoozed'];
+
   let exportConfigs = {
     leads: getDefaultConfig('leads'),
     appointments: getDefaultConfig('appointments')
   };
+  let savedFilterPresets = [];
+  let activeExcludedStages = [];
+  let stageExclusionsSynced = false;
+
+  function normalizeExcludedStages(raw) {
+    const set = new Set();
+    if (Array.isArray(raw)) {
+      for (const s of raw) {
+        const key = typeof s === 'string' ? s.trim().toLowerCase() : '';
+        if (key && LEAD_STAGE_KEYS.has(key)) set.add(key);
+      }
+      return Array.from(set);
+    }
+    if (raw && typeof raw === 'object') {
+      if (Array.isArray(raw.excludedStages)) {
+        for (const s of raw.excludedStages) {
+          const key = typeof s === 'string' ? s.trim().toLowerCase() : '';
+          if (key && LEAD_STAGE_KEYS.has(key)) set.add(key);
+        }
+      }
+      if (raw.dead) set.add('dead');
+      if (raw.delivered) {
+        set.add('delivered');
+        set.add('sold');
+      }
+      if (raw.snoozed) set.add('snoozed');
+    }
+    return Array.from(set);
+  }
+
+  function countActiveStageExclusions(excluded = activeExcludedStages) {
+    return Array.isArray(excluded) ? excluded.length : 0;
+  }
+
+  function getIncludedStages(excluded = activeExcludedStages) {
+    const exclSet = new Set(normalizeExcludedStages(excluded));
+    return LEAD_STAGES.filter((s) => !exclSet.has(s.key));
+  }
 
   function getViewConfig(viewType = getCurrentViewType()) {
     return viewType === 'appointments' ? exportConfigs.appointments : exportConfigs.leads;
@@ -240,30 +301,88 @@
     }
   }
 
+  const MAX_SAVED_PRESETS = 50;
+
+  function sanitizeLoadedPresets(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const clean = [];
+    for (const p of rawList) {
+      if (!p || typeof p !== 'object' || typeof p.name !== 'string') continue;
+      const name = p.name.trim().slice(0, 64);
+      if (!name) continue;
+      clean.push({
+        id: typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 80) : `preset-${clean.length}-${Date.now()}`,
+        name,
+        filters: p.filters && typeof p.filters === 'object' ? p.filters : {},
+        activeFilters: Array.isArray(p.activeFilters) ? p.activeFilters.slice(0, 32) : undefined,
+        rollingDate: typeof p.rollingDate === 'string' ? p.rollingDate : 'keep',
+        excludedStages: normalizeExcludedStages(p.excludedStages ?? p.stageExclusions),
+        hiddenInMenu: Boolean(p.hiddenInMenu),
+        createdAt: typeof p.createdAt === 'string' ? p.createdAt : new Date().toISOString()
+      });
+      if (clean.length >= MAX_SAVED_PRESETS) break;
+    }
+    return clean;
+  }
+
   async function loadConfig() {
     if (!hasValidRuntime() || !chrome.storage?.local) return;
     try {
-      const data = await chrome.storage.local.get([STORAGE_KEY, LEGACY_STORAGE_KEY]);
+      const data = await chrome.storage.local.get([
+        STORAGE_KEY,
+        LEGACY_STORAGE_KEY,
+        PRESETS_STORAGE_KEY,
+        STAGE_EXCLUSIONS_STORAGE_KEY
+      ]);
       const v3 = data?.[STORAGE_KEY];
       const legacy = data?.[LEGACY_STORAGE_KEY];
       exportConfigs = {
         leads: normalizeConfig(v3?.leads || legacy, 'leads'),
         appointments: normalizeConfig(v3?.appointments, 'appointments')
       };
+      savedFilterPresets = sanitizeLoadedPresets(data?.[PRESETS_STORAGE_KEY]);
+      activeExcludedStages = normalizeExcludedStages(data?.[STAGE_EXCLUSIONS_STORAGE_KEY]);
     } catch {
       exportConfigs = {
         leads: getDefaultConfig('leads'),
         appointments: getDefaultConfig('appointments')
       };
+      savedFilterPresets = [];
+      activeExcludedStages = [];
     }
   }
 
   async function saveConfig() {
-    if (!hasValidRuntime() || !chrome.storage?.local) return;
+    if (!hasValidRuntime() || !chrome.storage?.local) return false;
     try {
       await chrome.storage.local.set({ [STORAGE_KEY]: exportConfigs });
+      return true;
     } catch {
-      // ignore storage errors
+      return false;
+    }
+  }
+
+  async function saveFilterPresets() {
+    if (!hasValidRuntime() || !chrome.storage?.local) return false;
+    try {
+      const bounded = savedFilterPresets.slice(0, MAX_SAVED_PRESETS);
+      await chrome.storage.local.set({ [PRESETS_STORAGE_KEY]: bounded });
+      savedFilterPresets = bounded;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function saveStageExclusions() {
+    if (!hasValidRuntime() || !chrome.storage?.local) return false;
+    try {
+      await chrome.storage.local.set({
+        [STAGE_EXCLUSIONS_STORAGE_KEY]: { excludedStages: activeExcludedStages }
+      });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -659,13 +778,14 @@
         position: fixed;
         inset: 0;
         z-index: 2147483646;
-        background: rgba(5, 8, 15, 0.72);
-        backdrop-filter: blur(3px);
+        background: var(--color-overlay, rgba(0, 0, 0, 0.66));
         display: grid;
         place-items: center;
-        padding: 20px;
-        font: 14px/1.45 Roboto, 'Helvetica Neue', sans-serif;
-        color: #f5f7ff;
+        padding: 24px;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif;
+        color: var(--color-text-dropdown, #FCFCFC);
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
       }
       #${EXPORT_MENU_ID} *, #${EXPORT_MENU_ID} *::before, #${EXPORT_MENU_ID} *::after {
         box-sizing: border-box;
@@ -677,19 +797,20 @@
         max-height: 640px;
         display: flex;
         flex-direction: column;
-        background: radial-gradient(circle at 100% 0%, #1b2847 0%, transparent 65%), #0b0e16;
-        color: #f5f7ff;
-        border: 1px solid #ffffff1c;
-        border-radius: 10px;
-        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+        background: var(--color-modal-background, #2A2C32);
+        color: var(--color-text-dropdown, #FCFCFC);
+        border: 1px solid var(--color-border, #36383F);
+        border-radius: 8px;
+        box-shadow: 0 24px 38px 3px rgba(0, 0, 0, 0.24);
         overflow: hidden;
       }
       .dc-em-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        padding: 14px 8px 12px 16px;
+        gap: 16px;
+        min-height: 60px;
+        padding: 14px 20px;
         flex-shrink: 0;
       }
       .dc-em-header-right {
@@ -700,57 +821,51 @@
       .dc-em-brand {
         display: flex;
         align-items: center;
-        gap: 12px;
+        gap: 10px;
         min-width: 0;
-      }
-      .dc-em-mark {
-        width: 32px;
-        height: 32px;
-        border-radius: 8px;
-        background: linear-gradient(135deg, #1d4ed8, #0284c7);
-        display: grid;
-        place-items: center;
-        font-size: 13px;
-        font-weight: 800;
-        letter-spacing: -0.03em;
-        color: #ffffff;
-        flex-shrink: 0;
       }
       .dc-em-title-stack {
         display: flex;
         flex-direction: column;
-        justify-content: space-between;
-        height: 32px;
+        gap: 2px;
       }
       .dc-em-title {
-        font-size: 18px;
-        line-height: 20px;
-        font-weight: 700;
-        letter-spacing: -0.025em;
-        color: #f5f7ff;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 18px !important;
+        line-height: 22px !important;
+        font-weight: 600 !important;
+        color: var(--color-text-dropdown, #FCFCFC);
       }
       .dc-em-sub {
         font-size: 12px;
-        line-height: 12px;
-        color: #a6b0c8;
+        line-height: 16px;
+        color: var(--color-text-lighter, #9B9B9B);
       }
       .dc-em-icon-btn {
-        width: 44px;
-        height: 44px;
-        border: none;
+        width: 34px;
+        height: 34px;
+        min-width: 0 !important;
+        padding: 0 !important;
+        border: 0;
         border-radius: 6px;
         background: transparent;
-        color: #a6b0c8;
-        font-size: 16px;
-        display: grid;
+        color: var(--color-text-lighter, #9B9B9B) !important;
+        font-size: 16px !important;
+        display: inline-grid;
         place-items: center;
         cursor: pointer;
         transition: background-color 140ms ease, color 140ms ease;
       }
-      .dc-em-icon-btn:hover { background: #ffffff0e; color: #f5f7ff; }
-      .dc-em-icon-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; background: #ffffff1f; color: #f5f7ff; }
+      .dc-em-icon-btn:hover {
+        background: var(--color-list-item-hover, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      .dc-em-icon-btn:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: 2px;
+      }
 
-      .dc-em-divider { height: 1px; background: #ffffff14; flex-shrink: 0; }
+      .dc-em-divider { height: 1px; background: var(--color-border, #36383F); flex-shrink: 0; }
 
       /* Two-column body where each column scrolls independently */
       .dc-em-columns {
@@ -767,7 +882,7 @@
         }
         .dc-em-pane.right {
           border-left: none;
-          border-top: 1px solid #ffffff14;
+          border-top: 1px solid var(--color-border, #36383F);
         }
       }
       .dc-em-pane {
@@ -777,11 +892,11 @@
         overflow: hidden;
       }
       .dc-em-pane.right {
-        border-left: 1px solid #ffffff14;
+        border-left: 1px solid var(--color-border, #36383F);
       }
       .dc-em-pane-top {
-        padding: 10px 14px;
-        border-bottom: 1px solid #ffffff14;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--color-border, #36383F);
         display: flex;
         flex-direction: column;
         gap: 8px;
@@ -800,41 +915,46 @@
       }
       .dc-em-mini-btn {
         min-height: 28px;
-        padding: 0 8px;
-        border: none;
+        min-width: 0 !important;
+        padding: 0 10px !important;
+        border: 0;
         border-radius: 5px;
         background: transparent;
-        color: #93c5fd;
-        font: inherit;
-        font-size: 11px;
-        font-weight: 600;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        text-transform: none !important;
         cursor: pointer;
         transition: background-color 140ms ease;
       }
-      .dc-em-mini-btn:hover { background: #ffffff12; }
-      .dc-em-mini-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; }
+      .dc-em-mini-btn:hover { background: var(--color-list-item-hover, #36383F); }
+      .dc-em-mini-btn:focus-visible { outline: 2px solid var(--color-primary-bright, #7864AF); outline-offset: -2px; }
       .dc-em-mini-btn.active {
-        background: #1d4ed8;
-        color: #ffffff;
+        background: var(--color-button-ui, #4E3C81);
+        color: var(--color-primary-button-text, #FCFCFC) !important;
       }
-      .dc-em-mini-btn.active:hover { background: #2563eb; }
-      .dc-em-tag.empty { background: #ffffff0a; color: #64748b; }
+      .dc-em-mini-btn.active:hover { background: var(--color-primary-hover, #5A469B); }
+      .dc-em-tag.empty {
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-lighter, #9B9B9B);
+      }
 
       .dc-em-search {
         width: 100%;
         min-height: 38px;
-        padding: 0 11px;
-        border: 1px solid #55627e;
+        padding: 0 12px;
+        border: 1px solid var(--color-border-dropdown, #474A52);
         border-radius: 6px;
-        background: #131826;
-        color: #f5f7ff;
-        font: inherit;
-        font-size: 13px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 14px !important;
         outline: none;
-        transition: border-color 140ms ease, background-color 140ms ease;
+        transition: border-color 140ms ease;
       }
-      .dc-em-search::placeholder { color: #8390ad; }
-      .dc-em-search:focus { background: #1c2438; border-color: #93c5fd; }
+      .dc-em-search::placeholder { color: var(--color-input-placeholder, #8B909C); }
+      .dc-em-search:focus { border-color: var(--color-primary-bright, #7864AF); }
 
       .dc-em-scroll {
         flex: 1;
@@ -844,43 +964,49 @@
         flex-direction: column;
       }
       .dc-em-section-label {
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
-        color: #a6b0c8;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--color-text-dropdown, #FCFCFC);
       }
       .dc-em-selected-row {
         display: flex;
         align-items: center;
         gap: 8px;
         min-height: 40px;
-        padding: 6px 10px 6px 14px;
+        padding: 6px 12px 6px 16px;
         cursor: grab;
         user-select: none;
         border-top: 1px solid transparent;
         border-bottom: 1px solid transparent;
         transition: background-color 140ms ease, border-color 140ms ease;
       }
-      .dc-em-selected-row:hover { background: #ffffff0e; }
-      .dc-em-selected-row.is-drop { border-top-color: #3b82f6; background: #ffffff14; }
-      .dc-em-handle { color: #64748b; font-size: 12px; letter-spacing: -2px; flex-shrink: 0; }
-      .dc-em-index { color: #8390ad; font-size: 12px; min-width: 18px; flex-shrink: 0; }
-      .dc-em-row-label { flex: 1; font-size: 13px; font-weight: 500; color: #f5f7ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dc-em-selected-row:hover { background: var(--color-list-item-hover, #36383F); }
+      .dc-em-selected-row.is-drop {
+        border-top-color: var(--color-primary-bright, #7864AF);
+        background: var(--color-list-item-hover, #36383F);
+      }
+      .dc-em-handle { color: var(--color-text-lighter, #9B9B9B); font-size: 12px; letter-spacing: -2px; flex-shrink: 0; }
+      .dc-em-index { color: var(--color-text-lighter, #9B9B9B); font-size: 12px; min-width: 18px; flex-shrink: 0; }
+      .dc-em-row-label { flex: 1; font-size: 13px; font-weight: 500; color: var(--color-text-dropdown, #FCFCFC); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .dc-em-remove {
         width: 28px;
         height: 28px;
-        border: none;
+        min-width: 0 !important;
+        padding: 0 !important;
+        border: 0;
         border-radius: 6px;
         background: transparent;
-        color: #a6b0c8;
+        color: var(--color-text-lighter, #9B9B9B) !important;
         cursor: pointer;
-        display: grid;
+        display: inline-grid;
         place-items: center;
-        font-size: 12px;
+        font-size: 12px !important;
       }
-      .dc-em-remove:hover { background: #ffffff14; color: #fda4af; }
-      .dc-em-remove:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; }
+      .dc-em-remove:hover {
+        background: var(--color-list-item-dark-hover, #474A52);
+        color: var(--color-red, #FF4C5C) !important;
+      }
+      .dc-em-remove:focus-visible { outline: 2px solid var(--color-primary-bright, #7864AF); outline-offset: -2px; }
 
       .dc-em-group-row {
         display: flex;
@@ -890,17 +1016,19 @@
         padding-right: 8px;
         transition: background-color 140ms ease;
       }
-      .dc-em-group-row:hover { background: #ffffff0a; }
+      .dc-em-group-row:hover { background: var(--color-list-item-hover, #36383F); }
       .dc-em-group-btn {
         flex: 1;
         min-height: 42px;
-        padding: 8px 8px 8px 14px;
-        border: none;
+        min-width: 0 !important;
+        padding: 8px 8px 8px 16px !important;
+        border: 0;
         background: transparent;
-        color: #f5f7ff;
-        font: inherit;
-        font-size: 13px;
-        font-weight: 600;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+        text-transform: none !important;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -908,7 +1036,7 @@
         cursor: pointer;
         text-align: left;
       }
-      .dc-em-group-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; background: #ffffff1f; }
+      .dc-em-group-btn:focus-visible { outline: 2px solid var(--color-primary-bright, #7864AF); outline-offset: -2px; }
       .dc-em-group-left { display: flex; align-items: center; gap: 8px; }
       .dc-em-tag {
         font-size: 11px;
@@ -916,75 +1044,98 @@
         font-weight: 600;
         padding: 1px 6px;
         border-radius: 4px;
-        background: #ffffff14;
-        color: #cbd5e1;
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-lighter, #9B9B9B);
       }
-      .dc-em-tag.active { background: #1d4ed8; color: #ffffff; }
-      .dc-em-tag.pii { background: #78350f; color: #fcd34d; }
+      .dc-em-tag.active {
+        background: var(--color-button-ui, #4E3C81);
+        color: var(--color-primary-button-text, #FCFCFC);
+      }
+      .dc-em-tag.pii {
+        background: var(--dc-theme-warning-subtle, #5f4106);
+        color: var(--dc-theme-warning-muted, #eea210);
+      }
 
       .dc-em-field-row {
         display: flex;
         align-items: center;
         gap: 10px;
         min-height: 38px;
-        padding: 5px 14px 5px 26px;
+        padding: 5px 16px 5px 28px;
         cursor: pointer;
         user-select: none;
         transition: background-color 140ms ease;
       }
-      .dc-em-field-row:hover { background: #ffffff0e; }
-      .dc-em-field-row.locked { opacity: 0.42; cursor: not-allowed; }
+      .dc-em-field-row:hover { background: var(--color-list-item-hover, #36383F); }
+      .dc-em-field-row.locked { opacity: 0.45; cursor: not-allowed; }
+      .dc-em-field-row input[type="checkbox"] {
+        accent-color: var(--dc-theme-primary-default, var(--color-button-ui-inverted, #624BA1));
+        width: 16px;
+        height: 16px;
+      }
       .dc-em-field-key {
         font-family: inherit;
         font-size: 12px;
-        color: #8390ad;
+        color: var(--color-text-lighter, #9B9B9B);
         flex-shrink: 0;
       }
-      .dc-em-empty { padding: 14px; font-size: 13px; color: #a6b0c8; }
+      .dc-em-empty { padding: 16px; font-size: 13px; color: var(--color-text-lighter, #9B9B9B); }
 
       .dc-em-footer {
         display: flex;
         align-items: center;
-        justify-content: flex-end;
-        gap: 10px;
-        padding: 12px 16px;
-        border-top: 1px solid #ffffff14;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 14px 20px;
+        border-top: 1px solid var(--color-border, #36383F);
         flex-shrink: 0;
       }
-      .dc-em-footer-actions { display: flex; align-items: center; gap: 6px; }
+      .dc-em-footer-actions {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
       .dc-em-ghost-btn {
+        height: 40px;
         min-height: 40px;
-        padding: 0 12px;
-        border: none;
+        min-width: 0 !important;
+        padding: 0 20px !important;
+        border: 0;
         border-radius: 6px;
-        background: transparent;
-        color: #93c5fd;
-        font: inherit;
-        font-size: 13px;
-        font-weight: 600;
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 15px !important;
+        font-weight: 600 !important;
+        text-transform: none !important;
         cursor: pointer;
         transition: background-color 140ms ease;
       }
-      .dc-em-ghost-btn:hover { background: #ffffff0e; }
-      .dc-em-ghost-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; background: #ffffff1f; }
+      .dc-em-ghost-btn:hover { background: var(--color-list-item-dark-hover, #474A52); }
+      .dc-em-ghost-btn:focus-visible { outline: 2px solid var(--color-primary-bright, #7864AF); outline-offset: 2px; }
       .dc-em-primary-btn {
+        height: 40px;
         min-height: 40px;
-        padding: 0 16px;
-        border: none;
+        min-width: 0 !important;
+        padding: 0 20px !important;
+        border: 0;
         border-radius: 6px;
-        background: #2563eb;
-        color: #ffffff;
-        font: inherit;
-        font-size: 13px;
-        font-weight: 700;
+        background: var(--color-button-ui, #4E3C81);
+        color: var(--color-primary-button-text, #FCFCFC) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 15px !important;
+        font-weight: 600 !important;
+        text-transform: none !important;
         cursor: pointer;
         transition: background-color 140ms ease;
       }
-      .dc-em-primary-btn:hover { background: #3b82f6; }
-      .dc-em-primary-btn:focus-visible { outline: 2px solid #bfdbfe; outline-offset: -2px; background: #3b82f6; }
+      .dc-em-primary-btn:hover { background: var(--color-primary-hover, #5A469B); }
+      .dc-em-primary-btn:focus-visible { outline: 2px solid var(--color-primary-bright, #7864AF); outline-offset: 2px; }
 
       @media (prefers-reduced-motion: reduce) {
-        #${EXPORT_MENU_ID} * { transition-duration: 0.001ms !important; }
+        #${EXPORT_MENU_ID} *, #${PRESETS_MODAL_ID} * { transition-duration: 0.001ms !important; }
       }
     `;
     (document.head || document.documentElement).appendChild(style);
@@ -1000,6 +1151,10 @@
     }
     const backdrop = document.getElementById(EXPORT_MENU_ID);
     if (backdrop) backdrop.remove();
+    const presetsBackdrop = document.getElementById(PRESETS_MODAL_ID);
+    if (presetsBackdrop) presetsBackdrop.remove();
+    closeStagePopover();
+    closePresetsPopover();
   }
 
   function openExportModal(exportBtn) {
@@ -1018,15 +1173,12 @@
     const modal = document.createElement('div');
     modal.className = 'dc-em-dialog';
 
-    // Compact Vibink-style header (32px mark + stacked title/subtitle + 44px close button)
+    // Native DriveCentric header (clean title/subtitle + close button)
     const header = document.createElement('div');
     header.className = 'dc-em-header';
 
     const brand = document.createElement('div');
     brand.className = 'dc-em-brand';
-    const mark = document.createElement('div');
-    mark.className = 'dc-em-mark';
-    mark.textContent = 'DC';
     const stack = document.createElement('div');
     stack.className = 'dc-em-title-stack';
     const title = document.createElement('div');
@@ -1036,7 +1188,7 @@
     sub.className = 'dc-em-sub';
     sub.textContent = `${viewType === 'appointments' ? 'Appointments' : 'Leads'} · Saved automatically`;
     stack.append(title, sub);
-    brand.append(mark, stack);
+    brand.append(stack);
 
     const headerRight = document.createElement('div');
     headerRight.className = 'dc-em-header-right';
@@ -1546,6 +1698,1596 @@
       });
   }
 
+  const ROLLING_DATE_OPTIONS = [
+    { value: 'keep', label: 'Keep saved date' },
+    { value: 'today', label: 'Today (rolling)' },
+    { value: 'last-7d', label: 'Last 7 days' },
+    { value: 'last-30d', label: 'Last 30 days' },
+    { value: 'last-90d', label: 'Last 90 days' },
+    { value: 'last-6m', label: 'Last 6 months' },
+    { value: 'this-month', label: 'This month' },
+    { value: 'last-month', label: 'Last month' },
+    { value: 'clear', label: 'No date filter' }
+  ];
+
+  const QUICK_DATE_CHIPS = [
+    { value: 'last-7d', label: 'Last 7d' },
+    { value: 'last-30d', label: 'Last 30d' },
+    { value: 'last-90d', label: 'Last 90d' },
+    { value: 'last-6m', label: 'Last 6 mo' },
+    { value: 'this-month', label: 'This Month' },
+    { value: 'last-month', label: 'Last Month' },
+    { value: 'clear', label: 'Clear Date' }
+  ];
+
+  function updatePresetsButtonLabel() {
+    const btn = document.getElementById(PRESETS_BTN_ID);
+    if (!btn) return;
+    btn.textContent = 'Presets ▾';
+  }
+
+  function formatStagePillLabel(excluded = activeExcludedStages) {
+    const clean = normalizeExcludedStages(excluded);
+    if (clean.length === 0) return '';
+    const included = getIncludedStages(clean);
+    if (included.length === 1) return included[0].label;
+    return `${included.length} Stage(s)`;
+  }
+
+  function findAddFilterAnchor() {
+    const candidates = document.querySelectorAll(
+      'button, [role="button"], [class*="add-filter"], [class*="filter"] button'
+    );
+    for (const el of candidates) {
+      if (el.id === STAGE_PILL_ID || el.closest(`#${STAGE_PILL_ID}`)) continue;
+      if (el.children.length > 3) continue;
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!/^\+?\s*add\s+filter$/i.test(text)) continue;
+      if (!el.getClientRects().length) continue;
+      let anchor = el;
+      if (
+        anchor.parentElement &&
+        anchor.parentElement.tagName.includes('-') &&
+        anchor.parentElement.children.length === 1 &&
+        anchor.parentElement.parentElement
+      ) {
+        anchor = anchor.parentElement;
+      }
+      return anchor;
+    }
+    return null;
+  }
+
+  let activePopoverCleanup = null;
+
+  function closeStagePopover() {
+    if (activePopoverCleanup) {
+      const fn = activePopoverCleanup;
+      activePopoverCleanup = null;
+      fn();
+    }
+    const existing = document.getElementById(STAGE_POPOVER_ID);
+    if (existing) existing.remove();
+  }
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  // Bold Font Awesome times-circle path (matches DriveCentric's native filter chip clear icon)
+  const FA_CIRCLE_XMARK_D =
+    'M256 8C119 8 8 119 8 256s111 248 248 248 248-111 248-248S393 8 256 8z' +
+    'm121.6 313.1c4.7 4.7 4.7 12.3 0 17L338 377.6c-4.7 4.7-12.3 4.7-17 0L256 312l-65.1 65.6' +
+    'c-4.7 4.7-12.3 4.7-17 0L134.4 338c-4.7-4.7-4.7-12.3 0-17l65.6-65-65.6-65.1' +
+    'c-4.7-4.7-4.7-12.3 0-17l39.6-39.6c4.7-4.7 12.3-4.7 17 0l65 65.7 65.1-65.6' +
+    'c4.7-4.7 12.3-4.7 17 0l39.6 39.6c4.7 4.7 4.7 12.3 0 17L312 256l65.6 65.1z';
+  const FA_SQUARE_CHECK_D =
+    'M64 32C28.7 32 0 60.7 0 96V416c0 35.3 28.7 64 64 64H384' +
+    'c35.3 0 64-28.7 64-64V96c0-35.3-28.7-64-64-64H64z' +
+    'M337 209L209 337c-9.4 9.4-24.6 9.4-33.9 0l-64-64' +
+    'c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0l47 47 111-111' +
+    'c9.4-9.4 24.6-9.4 33.9 0s9.4 24.6 0 33.9z';
+  const FA_SQUARE_EMPTY_D =
+    'M384 80c8.8 0 16 7.2 16 16V416c0 8.8-7.2 16-16 16H64' +
+    'c-8.8 0-16-7.2-16-16V96c0-8.8 7.2-16 16-16H384z' +
+    'M64 32C28.7 32 0 60.7 0 96V416c0 35.3 28.7 64 64 64H384' +
+    'c35.3 0 64-28.7 64-64V96c0-35.3-28.7-64-64-64H64z';
+  const FA_CALENDAR_D =
+    'M128 0c17.7 0 32 14.3 32 32V64H288V32c0-17.7 14.3-32 32-32s32 14.3 32 32V64h48' +
+    'c26.5 0 48 21.5 48 48v48H0V112C0 85.5 21.5 64 48 64H96V32c0-17.7 14.3-32 32-32z' +
+    'M0 192H448V464c0 26.5-21.5 48-48 48H48c-26.5 0-48-21.5-48-48V192z';
+  const FA_USER_D =
+    'M224 256A128 128 0 1 0 224 0a128 128 0 1 0 0 256z' +
+    'm-45.7 48C79.8 304 0 383.8 0 482.3C0 498.7 13.3 512 29.7 512H418.3' +
+    'c16.4 0 29.7-13.3 29.7-29.7C448 383.8 368.2 304 269.7 304H178.3z';
+  const FA_LAYERS_D =
+    'M264.5 5.2c14.9-6.9 32.1-6.9 47 0l218.6 101c8.5 3.9 13.9 12.4 13.9 21.8s-5.4 17.9-13.9 21.8' +
+    'l-218.6 101c-14.9 6.9-32.1 6.9-47 0L45.9 149.8C37.4 145.8 32 137.3 32 128s5.4-17.9 13.9-21.8' +
+    'L264.5 5.2zM476.9 209.6l53.2 24.6c8.5 3.9 13.9 12.4 13.9 21.8s-5.4 17.9-13.9 21.8' +
+    'l-218.6 101c-14.9 6.9-32.1 6.9-47 0L45.9 277.8C37.4 273.8 32 265.3 32 256s5.4-17.9 13.9-21.8' +
+    'l53.2-24.6 152 70.2c23.4 10.8 50.4 10.8 73.8 0l152-70.2z';
+  const FA_FILTER_D =
+    'M3.9 54.9C10.5 40.9 24.5 32 40 32H472c15.5 0 29.5 8.9 36.1 22.9s4.6 30.5-5.2 42.5' +
+    'L320 320.9V448c0 12.1-6.8 23.2-17.7 28.6s-23.8 4.3-33.5-3l-64-48c-8.1-6-12.8-15.5-12.8-25.6' +
+    'V320.9L9 97.3C-.7 85.4-2.8 68.8 3.9 54.9z';
+  const FA_EYE_D =
+    'M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6' +
+    'C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6' +
+    'c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1' +
+    'C433.5 68.8 368.8 32 288 32zM144 256a144 144 0 1 1 288 0 144 144 0 1 1 -288 0z' +
+    'm144-64c0 35.3-28.7 64-64 64c-7.1 0-13.9-1.2-20.3-3.3c-5.5-1.8-11.9 1.6-11.7 7.4' +
+    'c.3 6.9 1.3 13.8 3.2 20.7c13.7 51.2 66.4 81.6 117.6 67.9s81.6-66.4 67.9-117.6' +
+    'c-11.1-41.5-47.8-69.4-88.6-71.1c-5.8-.2-9.2 6.1-7.4 11.7c2.1 6.4 3.3 13.2 3.3 20.3z';
+  const FA_EYE_SLASH_D =
+    'M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1' +
+    's6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6' +
+    'c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1z' +
+    'M223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7' +
+    'L408 294.5c8.4-19.3 10.6-41.4 4.8-63.3c-11.1-41.5-47.8-69.4-88.6-71.1c-5.8-.2-9.2 6.1-7.4 11.7' +
+    'c2.1 6.4 3.3 13.2 3.3 20.3c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8z' +
+    'M373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2' +
+    'L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6' +
+    'c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5L373 389.9z';
+  const FA_PEN_D =
+    'M362.7 19.3L314.3 67.7 444.3 197.7l48.4-48.4c25-25 25-65.5 0-90.5L453.3 19.3' +
+    'c-25-25-65.5-25-90.5 0zm-71 71L58.6 323.5c-10.4 10.4-18 23.3-22.2 37.4L1 481.2' +
+    'C-1.5 489.7 .8 498.8 7 505s15.3 8.5 23.7 6.1l120.3-35.4c14.1-4.2 27-11.8 37.4-22.2' +
+    'L421.7 220.3 291.7 90.3z';
+
+  function createSvgIcon(pathData, viewBox) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', viewBox);
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('fill', 'currentColor');
+    path.setAttribute('d', pathData);
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function syncPillMetricsFromSibling(pill) {
+    const sib = pill?.previousElementSibling;
+    if (!sib) return;
+    const targetBtn = sib.matches?.('button, [role="button"]')
+      ? sib
+      : sib.querySelector?.('button, [role="button"]') || sib;
+    try {
+      const boxRect = targetBtn.getBoundingClientRect();
+      const cs = window.getComputedStyle(targetBtn);
+      const wrapCs = window.getComputedStyle(sib);
+      const setVar = (name, val) => {
+        if (val && val !== 'auto' && val !== 'normal') pill.style.setProperty(name, val);
+      };
+      if (boxRect.height >= 28 && boxRect.height <= 48) {
+        pill.style.setProperty('--dc-chip-h', `${boxRect.height}px`);
+      }
+      setVar('--dc-chip-pl', cs.paddingLeft);
+      setVar('--dc-chip-pr', cs.paddingRight);
+      setVar('--dc-chip-mt', wrapCs.marginTop);
+      setVar('--dc-chip-mb', wrapCs.marginBottom);
+      setVar('--dc-chip-mr', wrapCs.marginRight !== '0px' ? wrapCs.marginRight : cs.marginRight);
+      setVar('--dc-chip-radius', cs.borderRadius);
+      let textEl = targetBtn;
+      const walker = document.createTreeWalker(targetBtn, NodeFilter.SHOW_TEXT);
+      let textNode;
+      while ((textNode = walker.nextNode())) {
+        if (textNode.nodeValue && textNode.nodeValue.trim().length > 0 && textNode.parentElement) {
+          textEl = textNode.parentElement;
+          break;
+        }
+      }
+      const textCs = window.getComputedStyle(textEl);
+      if (textCs.fontFamily) pill.style.setProperty('--dc-chip-ff', textCs.fontFamily);
+      if (textCs.fontSize) pill.style.setProperty('--dc-chip-fs', textCs.fontSize);
+      if (textCs.fontWeight) pill.style.setProperty('--dc-chip-fw', textCs.fontWeight);
+      if (textCs.letterSpacing) pill.style.setProperty('--dc-chip-ls', textCs.letterSpacing);
+      const ico = targetBtn.querySelector?.('svg, i, fa-icon');
+      if (ico) {
+        const icoH = Math.round(ico.getBoundingClientRect().height);
+        if (icoH >= 12 && icoH <= 22) {
+          pill.style.setProperty('--dc-chip-ico', `${icoH}px`);
+        }
+        const sibSvg = ico.tagName?.toLowerCase() === 'svg' ? ico : ico.querySelector?.('svg');
+        const sibPath = sibSvg?.querySelector?.('path')?.getAttribute('d');
+        const sibViewBox = sibSvg?.getAttribute('viewBox');
+        const clearBtn = pill.querySelector('.dc-stage-pill-clear');
+        if (clearBtn && sibPath && sibPath.length <= 2048 && sibViewBox) {
+          clearBtn.replaceChildren(createSvgIcon(sibPath, sibViewBox));
+        }
+      }
+    } catch {
+      // keep CSS variable defaults
+    }
+  }
+
+  function openStagePopover(pillEl) {
+    if (document.getElementById(STAGE_POPOVER_ID)) {
+      closeStagePopover();
+      return;
+    }
+    closeModal();
+    closeStagePopover();
+    ensureButtonStyles();
+
+    // Draft selection: set of INCLUDED stage keys (same UX as DriveCentric's Users multi-select).
+    const draftIncluded = new Set(getIncludedStages(activeExcludedStages).map((s) => s.key));
+
+    const rect = pillEl.getBoundingClientRect();
+    const topPx = Math.round(rect.bottom + 8);
+    const pop = document.createElement('div');
+    pop.id = STAGE_POPOVER_ID;
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Select lead stages');
+    pop.style.top = `${topPx}px`;
+    pop.style.left = `${Math.max(12, Math.min(Math.round(rect.left), window.innerWidth - 342))}px`;
+    pop.style.setProperty('--dc-sp-top', `${topPx}px`);
+
+    const content = document.createElement('div');
+    content.className = 'dc-sp-content';
+
+    const checkedIconProto = createSvgIcon(FA_SQUARE_CHECK_D, '0 32 448 448');
+    const emptyIconProto = createSvgIcon(FA_SQUARE_EMPTY_D, '0 32 448 448');
+
+    // Select-all row (matches drc-multi-select-select-all)
+    const selectAllRow = document.createElement('button');
+    selectAllRow.type = 'button';
+    selectAllRow.className = 'dc-sp-row dc-sp-select-all';
+    selectAllRow.setAttribute('role', 'checkbox');
+
+    const selectAllLabel = document.createElement('span');
+    selectAllLabel.className = 'dc-sp-name';
+    selectAllLabel.textContent = `All ${LEAD_STAGES.length} Stages`;
+
+    const selectAllBox = document.createElement('span');
+    selectAllBox.className = 'dc-sp-checkbox';
+    selectAllRow.append(selectAllLabel, selectAllBox);
+
+    const listWrap = document.createElement('div');
+    listWrap.className = 'dc-sp-list';
+
+    const rowMap = new Map();
+
+    const syncDraftUI = () => {
+      const allChecked = draftIncluded.size === LEAD_STAGES.length;
+      selectAllRow.setAttribute('aria-checked', allChecked ? 'true' : draftIncluded.size === 0 ? 'false' : 'mixed');
+      selectAllBox.classList.toggle('checked', allChecked);
+      selectAllBox.replaceChildren((allChecked ? checkedIconProto : emptyIconProto).cloneNode(true));
+
+      for (const { key } of LEAD_STAGES) {
+        const entry = rowMap.get(key);
+        if (!entry) continue;
+        const on = draftIncluded.has(key);
+        entry.row.setAttribute('aria-checked', String(on));
+        entry.box.classList.toggle('checked', on);
+        entry.box.replaceChildren((on ? checkedIconProto : emptyIconProto).cloneNode(true));
+      }
+    };
+
+    selectAllRow.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (draftIncluded.size === LEAD_STAGES.length) {
+        draftIncluded.clear();
+      } else {
+        for (const s of LEAD_STAGES) draftIncluded.add(s.key);
+      }
+      syncDraftUI();
+    });
+
+    for (const { key, label } of LEAD_STAGES) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'dc-sp-row';
+      row.setAttribute('role', 'checkbox');
+
+      const txt = document.createElement('span');
+      txt.className = 'dc-sp-name';
+      txt.textContent = label;
+
+      const box = document.createElement('span');
+      box.className = 'dc-sp-checkbox';
+
+      row.append(txt, box);
+      row.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (draftIncluded.has(key)) {
+          draftIncluded.delete(key);
+        } else {
+          draftIncluded.add(key);
+        }
+        syncDraftUI();
+      });
+      rowMap.set(key, { row, box });
+      listWrap.appendChild(row);
+    }
+    syncDraftUI();
+
+    content.append(selectAllRow, listWrap);
+
+    // Native DriveCentric footer: Clear (basic) + Save (filled)
+    const footer = document.createElement('div');
+    footer.className = 'dc-sp-footer';
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'dc-sp-btn dc-sp-btn--basic';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeStagePopover();
+      await applyStageExclusionsToPage([], { refresh: true });
+    });
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'dc-sp-btn dc-sp-btn--filled';
+    saveBtn.textContent = 'Save';
+    saveBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (draftIncluded.size === 0) {
+        showBanner('Select at least 1 stage (or click Clear to show all).', 'warn', { durationMs: 2800 });
+        return;
+      }
+      const nextExcluded = LEAD_STAGES.filter((s) => !draftIncluded.has(s.key)).map((s) => s.key);
+      closeStagePopover();
+      await applyStageExclusionsToPage(nextExcluded, { refresh: true });
+    });
+
+    footer.append(clearBtn, saveBtn);
+    pop.append(content, footer);
+
+    const onDocMouseDown = (e) => {
+      if (!pop.contains(e.target) && !pillEl.contains(e.target)) {
+        closeStagePopover();
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeStagePopover();
+      }
+    };
+    const cleanup = () => {
+      document.removeEventListener('mousedown', onDocMouseDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      const el = document.getElementById(STAGE_POPOVER_ID);
+      if (el) el.remove();
+    };
+    activePopoverCleanup = cleanup;
+
+    document.addEventListener('mousedown', onDocMouseDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.body.appendChild(pop);
+  }
+
+  function syncStageFilterPill() {
+    const existing = document.getElementById(STAGE_PILL_ID);
+    const isLeads = getCurrentViewType() === 'leads';
+    const exclCount = countActiveStageExclusions();
+
+    if (!isLeads || exclCount === 0) {
+      if (existing) existing.remove();
+      closeStagePopover();
+      return;
+    }
+
+    const labelText = formatStagePillLabel();
+    if (existing && existing.isConnected && existing.dataset.dcBridgeInstance === BRIDGE_INSTANCE_ID) {
+      const lbl = existing.querySelector('.dc-stage-pill-label');
+      if (lbl) lbl.textContent = labelText;
+      return;
+    }
+    if (existing) existing.remove();
+
+    const addFilterAnchor = findAddFilterAnchor();
+    if (!addFilterAnchor || !addFilterAnchor.parentElement) return;
+
+    ensureButtonStyles();
+
+    const pill = document.createElement('div');
+    pill.id = STAGE_PILL_ID;
+    pill.dataset.dcBridgeVersion = BRIDGE_VERSION;
+    pill.dataset.dcBridgeInstance = BRIDGE_INSTANCE_ID;
+
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = 'dc-stage-pill-main';
+
+    const lbl = document.createElement('span');
+    lbl.className = 'dc-stage-pill-label';
+    lbl.textContent = labelText;
+    mainBtn.appendChild(lbl);
+
+    mainBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openStagePopover(pill);
+    });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'dc-stage-pill-clear';
+    clearBtn.setAttribute('aria-label', 'Clear stage filter');
+    clearBtn.appendChild(createSvgIcon(FA_CIRCLE_XMARK_D, '0 0 512 512'));
+    clearBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeStagePopover();
+      await applyStageExclusionsToPage([], { refresh: true });
+    });
+
+    pill.append(mainBtn, clearBtn);
+    addFilterAnchor.parentElement.insertBefore(pill, addFilterAnchor);
+    syncPillMetricsFromSibling(pill);
+  }
+
+  function injectStageIntoAddFilterMenu() {
+    if (getCurrentViewType() !== 'leads') return false;
+    const lists = document.querySelectorAll('drc-single-selection-list .single-selection-list');
+    for (const list of lists) {
+      if (!list.getClientRects().length) continue;
+      const text = list.textContent || '';
+      // Only attach to DriveCentric's "+ Add Filter" menu (which lists Store, Users, Date, Source, etc.)
+      if (!(/\bStore\b/.test(text) && /\bUsers\b/.test(text) && /\bDate\b/.test(text))) continue;
+      if (list.querySelector(`#${ADD_FILTER_STAGE_ITEM_ID}`)) return true;
+
+      ensureButtonStyles();
+
+      const item = document.createElement('button');
+      item.id = ADD_FILTER_STAGE_ITEM_ID;
+      item.type = 'button';
+      item.className = 'dc-add-filter-stage-item';
+
+      const name = document.createElement('span');
+      name.textContent = 'Stage';
+      item.appendChild(name);
+
+      item.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        const anchorEl = document.getElementById(STAGE_PILL_ID) || findAddFilterAnchor();
+        // Close DriveCentric's native "+ Add Filter" dropdown cleanly before opening Stage picker.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        const addBtn = findAddFilterAnchor();
+        if (addBtn && list.isConnected) {
+          try {
+            addBtn.click();
+          } catch {
+            // ignore
+          }
+        }
+        window.setTimeout(() => {
+          const targetAnchor = document.getElementById(STAGE_PILL_ID) || anchorEl || findAddFilterAnchor();
+          if (targetAnchor) openStagePopover(targetAnchor);
+        }, 40);
+      });
+
+      // Place cleanly below cdk-virtual-scroll-viewport so Angular virtual scroll never touches it.
+      list.appendChild(item);
+      return true;
+    }
+    return false;
+  }
+
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (!e.isTrusted || !hasValidRuntime()) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      const btn = target.closest('button, [role="button"]');
+      if (!btn || btn.children.length > 3) return;
+      const label = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^clear\s+all$/i.test(label) && countActiveStageExclusions() > 0) {
+        if (getCurrentViewType() !== 'leads') return;
+        const addFilter = findAddFilterAnchor();
+        if (addFilter) {
+          const btnTop = btn.getBoundingClientRect().top;
+          const addTop = addFilter.getBoundingClientRect().top;
+          if (Math.abs(btnTop - addTop) > 80) return;
+        }
+        closeStagePopover();
+        applyStageExclusionsToPage([], { refresh: true, silent: true });
+        return;
+      }
+      if (!/^\+?\s*add\s+filter$/i.test(label)) return;
+      if (getCurrentViewType() !== 'leads') return;
+
+      // Angular renders the dropdown overlay on the next tick; check briefly without any permanent observer.
+      window.requestAnimationFrame(() => {
+        if (!injectStageIntoAddFilterMenu()) {
+          window.setTimeout(() => {
+            if (!injectStageIntoAddFilterMenu()) {
+              window.setTimeout(injectStageIntoAddFilterMenu, 140);
+            }
+          }, 50);
+        }
+      });
+    },
+    true
+  );
+
+  function summarizePresetTags(preset) {
+    const tags = [];
+    const rolling = preset?.rollingDate;
+    if (rolling && rolling !== 'keep') {
+      const match = ROLLING_DATE_OPTIONS.find((o) => o.value === rolling);
+      if (match) tags.push({ text: match.label, kind: 'active' });
+    } else if (preset?.filters?.date?.displayName) {
+      tags.push({ text: preset.filters.date.displayName, kind: 'default' });
+    } else if (preset?.filters?.date?.dateFrom) {
+      tags.push({ text: 'Saved date', kind: 'default' });
+    }
+
+    const f = preset?.filters && typeof preset.filters === 'object' ? preset.filters : {};
+    const countMap = [
+      ['stores', 'store', 'stores'],
+      ['users', 'user', 'users'],
+      ['teams', 'team', 'teams'],
+      ['sources', 'source', 'sources'],
+      ['tags', 'tag', 'tags'],
+      ['customerTags', 'cust tag', 'cust tags'],
+      ['makes', 'make', 'makes'],
+      ['models', 'model', 'models'],
+      ['years', 'year', 'years'],
+      ['vehicleStatuses', 'status', 'statuses'],
+      ['mileages', 'mileage', 'mileages']
+    ];
+    for (const [key, singular, plural] of countMap) {
+      if (Array.isArray(f[key]) && f[key].length > 0) {
+        tags.push({ text: `${f[key].length} ${f[key].length === 1 ? singular : plural}`, kind: 'default' });
+      }
+    }
+
+    const excl = normalizeExcludedStages(preset?.excludedStages ?? preset?.stageExclusions);
+    if (excl.length > 0) {
+      tags.push({ text: formatStagePillLabel(excl), kind: 'pii' });
+    }
+
+    if (tags.length === 0) tags.push({ text: 'All leads', kind: 'default' });
+    return tags;
+  }
+
+  async function applyStageExclusionsToPage(nextExcluded, { refresh = true, silent = false } = {}) {
+    if (!hasValidRuntime()) {
+      if (!silent) showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
+      return false;
+    }
+    const prevExcluded = [...activeExcludedStages];
+    const cleanNext = normalizeExcludedStages(nextExcluded);
+    activeExcludedStages = cleanNext;
+    updatePresetsButtonLabel();
+    syncStageFilterPill();
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'DC_SET_STAGE_EXCLUSIONS',
+        excludedStages: cleanNext,
+        refresh
+      });
+      if (!res?.ok) {
+        activeExcludedStages = prevExcluded;
+        updatePresetsButtonLabel();
+        syncStageFilterPill();
+        if (!silent) showBanner(res?.error || 'Could not update stage filters.', 'warn');
+        return false;
+      }
+      const saved = await saveStageExclusions();
+      if (!saved && !silent) {
+        showBanner('Applied stage filter, but could not save to browser storage.', 'warn');
+      } else if (!silent) {
+        const includedCount = LEAD_STAGES.length - activeExcludedStages.length;
+        showBanner(
+          activeExcludedStages.length > 0
+            ? `Showing ${includedCount} of ${LEAD_STAGES.length} stages in table & Lead Carousel.`
+            : 'Showing all lead stages.',
+          'success',
+          { durationMs: 3200 }
+        );
+      }
+      startBoundedMountWatch();
+      return true;
+    } catch {
+      activeExcludedStages = prevExcluded;
+      updatePresetsButtonLabel();
+      syncStageFilterPill();
+      if (!silent) showBanner('Could not reach DriveCentric tab — refresh to reconnect.', 'warn');
+      return false;
+    }
+  }
+
+  async function applySavedPreset(preset) {
+    if (!hasValidRuntime()) {
+      showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
+      return false;
+    }
+    try {
+      const presetExcluded = normalizeExcludedStages(preset.excludedStages ?? preset.stageExclusions);
+      const res = await chrome.runtime.sendMessage({
+        type: 'DC_APPLY_PIPELINE_FILTERS',
+        filters: preset.filters || {},
+        rollingDate: preset.rollingDate || 'keep',
+        excludedStages: presetExcluded
+      });
+      if (!res?.ok) {
+        showBanner(res?.error || 'Could not apply preset.', 'warn');
+        return false;
+      }
+      activeExcludedStages = presetExcluded;
+      await saveStageExclusions();
+      updatePresetsButtonLabel();
+      syncStageFilterPill();
+      startBoundedMountWatch();
+      showBanner(`Applied preset "${preset.name}".`, 'success', { durationMs: 3200 });
+      return true;
+    } catch {
+      showBanner('Could not reach DriveCentric tab — refresh to reconnect.', 'warn');
+      return false;
+    }
+  }
+
+  let activePresetsPopoverCleanup = null;
+
+  function closePresetsPopover() {
+    if (activePresetsPopoverCleanup) {
+      const fn = activePresetsPopoverCleanup;
+      activePresetsPopoverCleanup = null;
+      fn();
+    }
+    const existing = document.getElementById(PRESETS_POPOVER_ID);
+    if (existing) existing.remove();
+  }
+
+  function extractFilterItemLabel(item, { firstNameOnly = false, allowNumeric = false } = {}) {
+    if (item === null || item === undefined) return '';
+    let raw = '';
+    if (typeof item === 'number') {
+      raw = allowNumeric ? String(item) : '';
+    } else if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed || /^[0-9a-f-]{32,}$/i.test(trimmed) || (!allowNumeric && /^\d+$/.test(trimmed))) {
+        raw = '';
+      } else {
+        raw = trimmed;
+      }
+    } else if (typeof item === 'object') {
+      const candidate =
+        item.displayName ||
+        item.fullName ||
+        item.firstName ||
+        item.name ||
+        item.description ||
+        item.label ||
+        item.title ||
+        item.text ||
+        (typeof item.value === 'string' ? item.value : '');
+      raw = String(candidate || '').trim();
+      if (/^[0-9a-f-]{32,}$/i.test(raw) || (!allowNumeric && /^\d+$/.test(raw))) {
+        raw = '';
+      }
+    }
+    raw = raw.replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    if (firstNameOnly && raw.includes(' ')) raw = raw.split(' ')[0];
+    return raw.length > 20 ? `${raw.slice(0, 19)}…` : raw;
+  }
+
+  function formatCompactDateRange(dateObj) {
+    if (!dateObj || (!dateObj.dateFrom && !dateObj.dateTo)) return '';
+    const rawDisplay = typeof dateObj.displayName === 'string' ? dateObj.displayName.trim() : '';
+    const isCustom =
+      String(dateObj.identifier || '').trim().toLowerCase() === 'custom' ||
+      rawDisplay.toLowerCase() === 'custom' ||
+      !rawDisplay;
+    if (!isCustom) return rawDisplay;
+    const fmt = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    };
+    const fromStr = fmt(dateObj.dateFrom);
+    const toStr = fmt(dateObj.dateTo);
+    if (fromStr && toStr && fromStr !== toStr) return `${fromStr} – ${toStr}`;
+    return fromStr || toStr || 'Custom date';
+  }
+
+  function formatPresetStageSummary(excluded) {
+    const clean = normalizeExcludedStages(excluded);
+    if (clean.length === 0) return '';
+    const included = getIncludedStages(clean);
+    if (included.length === 1) return included[0].label;
+    if (included.length === 2) return `${included[0].label}, ${included[1].label}`;
+    return `${included.length} stages`;
+  }
+
+  function isKeyActiveInPreset(key, activeFiltersList) {
+    if (!Array.isArray(activeFiltersList) || activeFiltersList.length === 0) return true;
+    const normalized = new Set(
+      activeFiltersList.map((entry) => String(entry || '').trim().toLowerCase().replace(/[^a-z]/g, ''))
+    );
+    const aliasMap = {
+      stores: ['stores', 'store'],
+      users: ['users', 'user'],
+      teams: ['teams', 'team'],
+      date: ['date'],
+      sources: ['sources', 'source'],
+      makes: ['makes', 'make'],
+      models: ['models', 'model'],
+      years: ['years', 'year'],
+      vehicleStatuses: ['vehiclestatuses', 'vehiclestatus', 'newused'],
+      tags: ['tags', 'tag'],
+      customerTags: ['customertags', 'customertag'],
+      mileages: ['mileages', 'mileage'],
+      appointmentType: ['appointmenttype'],
+      appointmentStatus: ['appointmentstatus'],
+      appointmentConfirmationStatus: ['appointmentconfirmationstatus']
+    };
+    const aliases = aliasMap[key] || [key.toLowerCase()];
+    return aliases.some((a) => normalized.has(a));
+  }
+
+  function buildPresetDetailRows(preset) {
+    const rows = [];
+    const f = preset?.filters && typeof preset.filters === 'object' ? preset.filters : {};
+    const activeList = Array.isArray(preset?.activeFilters) ? preset.activeFilters : null;
+
+    // Date
+    const rolling = preset?.rollingDate;
+    if (rolling && rolling !== 'keep' && rolling !== 'clear') {
+      const match = ROLLING_DATE_OPTIONS.find((o) => o.value === rolling);
+      if (match) {
+        rows.push({
+          category: 'Date',
+          icon: 'calendar',
+          text: match.label.replace(/\s*\(rolling\)$/i, '')
+        });
+      }
+    } else if (rolling !== 'clear' && isKeyActiveInPreset('date', activeList)) {
+      const dateStr = formatCompactDateRange(f.date);
+      if (dateStr) {
+        rows.push({ category: 'Date', icon: 'calendar', text: dateStr });
+      }
+    }
+
+    // Users
+    if (isKeyActiveInPreset('users', activeList) && Array.isArray(f.users) && f.users.length > 0) {
+      const first = extractFilterItemLabel(f.users[0], { firstNameOnly: true });
+      let label;
+      if (f.users.length === 1 && first) {
+        label = first;
+      } else if (f.users.length === 2 && first) {
+        label = `${first} +1`;
+      } else {
+        label = `${f.users.length} ${f.users.length === 1 ? 'user' : 'users'}`;
+      }
+      rows.push({ category: 'Users', icon: 'user', text: label });
+    }
+
+    // Stages
+    const excl = normalizeExcludedStages(preset?.excludedStages ?? preset?.stageExclusions);
+    if (excl.length > 0) {
+      rows.push({ category: 'Stages', icon: 'layers', text: formatPresetStageSummary(excl) });
+    }
+
+    // Other array filters
+    const filterMeta = [
+      ['sources', 'Source', 'source', 'sources', false],
+      ['stores', 'Store', 'store', 'stores', false],
+      ['teams', 'Team', 'team', 'teams', false],
+      ['tags', 'Tags', 'tag', 'tags', false],
+      ['customerTags', 'Customer Tags', 'cust tag', 'cust tags', false],
+      ['vehicleStatuses', 'New/Used', 'status', 'statuses', false],
+      ['years', 'Year', 'year', 'years', true],
+      ['makes', 'Make', 'make', 'makes', false],
+      ['models', 'Model', 'model', 'models', false],
+      ['mileages', 'Mileage', 'mileage', 'mileages', true],
+      ['appointmentType', 'Appt Type', 'appt type', 'appt types', false],
+      ['appointmentStatus', 'Appt Status', 'appt status', 'appt statuses', false]
+    ];
+    for (const [key, category, singular, plural, allowNumeric] of filterMeta) {
+      if (!isKeyActiveInPreset(key, activeList)) continue;
+      if (!Array.isArray(f[key]) || f[key].length === 0) continue;
+      const first = extractFilterItemLabel(f[key][0], { allowNumeric });
+      let label;
+      if (first && f[key].length === 1) {
+        label = first;
+      } else if (first && f[key].length === 2) {
+        label = `${first} +1`;
+      } else {
+        label = `${f[key].length} ${f[key].length === 1 ? singular : plural}`;
+      }
+      rows.push({ category, icon: 'filter', text: label });
+    }
+
+    if (
+      isKeyActiveInPreset('appointmentConfirmationStatus', activeList) &&
+      f.appointmentConfirmationStatus
+    ) {
+      const confLabel = extractFilterItemLabel(f.appointmentConfirmationStatus) || 'Confirmed filter';
+      rows.push({ category: 'Confirmation', icon: 'filter', text: confLabel });
+    }
+
+    return rows;
+  }
+
+  function buildPresetSubtextTokens(preset) {
+    const rows = buildPresetDetailRows(preset);
+    if (rows.length === 0) {
+      return [{ icon: null, text: 'All leads' }];
+    }
+    if (rows.length > 4) {
+      return [...rows.slice(0, 3), { icon: null, text: `+${rows.length - 3}` }];
+    }
+    return rows;
+  }
+
+  function createPresetSubIcon(kind) {
+    if (kind === 'calendar') return createSvgIcon(FA_CALENDAR_D, '0 0 448 512');
+    if (kind === 'user') return createSvgIcon(FA_USER_D, '0 0 448 512');
+    if (kind === 'layers') return createSvgIcon(FA_LAYERS_D, '0 0 576 512');
+    if (kind === 'filter') return createSvgIcon(FA_FILTER_D, '0 0 512 512');
+    return null;
+  }
+
+  function openPresetsPopover(btnEl) {
+    if (document.getElementById(PRESETS_POPOVER_ID)) {
+      closePresetsPopover();
+      return;
+    }
+    closeModal();
+    closeStagePopover();
+    closePresetsPopover();
+    ensureButtonStyles();
+
+    const rect = btnEl.getBoundingClientRect();
+    const popWidth = 310;
+    const topPx = Math.round(rect.bottom + 8);
+    const leftPx = Math.max(12, Math.min(Math.round(rect.right - popWidth), window.innerWidth - popWidth - 12));
+
+    const pop = document.createElement('div');
+    pop.id = PRESETS_POPOVER_ID;
+    pop.setAttribute('role', 'menu');
+    pop.setAttribute('aria-label', 'Filter Presets');
+    pop.style.top = `${topPx}px`;
+    pop.style.left = `${leftPx}px`;
+
+    btnEl.setAttribute('aria-expanded', 'true');
+
+    const listWrap = document.createElement('div');
+    listWrap.className = 'dc-pp-list';
+
+    const visiblePresets = savedFilterPresets.filter((p) => !p.hiddenInMenu);
+
+    if (visiblePresets.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'dc-pp-empty';
+      empty.textContent =
+        savedFilterPresets.length > 0 ? 'All saved presets are hidden' : 'No saved presets yet';
+      listWrap.appendChild(empty);
+    } else {
+      for (const preset of visiblePresets) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'dc-pp-row dc-pp-preset';
+        row.setAttribute('role', 'menuitem');
+
+        const name = document.createElement('span');
+        name.className = 'dc-pp-name';
+        name.textContent = preset.name;
+
+        const sub = document.createElement('span');
+        sub.className = 'dc-pp-sub';
+        const tokens = buildPresetSubtextTokens(preset);
+        for (const tok of tokens) {
+          const item = document.createElement('span');
+          item.className = 'dc-pp-sub-item';
+          const ico = createPresetSubIcon(tok.icon);
+          if (ico) item.appendChild(ico);
+          const txt = document.createElement('span');
+          txt.textContent = tok.text;
+          item.appendChild(txt);
+          sub.appendChild(item);
+        }
+
+        row.append(name, sub);
+
+        row.addEventListener('click', async (e) => {
+          if (!e.isTrusted) return;
+          e.preventDefault();
+          e.stopPropagation();
+          closePresetsPopover();
+          await applySavedPreset(preset);
+        });
+        listWrap.appendChild(row);
+      }
+    }
+
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'dc-pp-actions';
+
+    const saveRow = document.createElement('button');
+    saveRow.type = 'button';
+    saveRow.className = 'dc-pp-row dc-pp-action';
+    saveRow.setAttribute('role', 'menuitem');
+    const saveName = document.createElement('span');
+    saveName.className = 'dc-pp-name';
+    saveName.textContent = 'Save Filters';
+    saveRow.appendChild(saveName);
+    saveRow.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePresetsPopover();
+      openSavePresetModal();
+    });
+
+    const manageRow = document.createElement('button');
+    manageRow.type = 'button';
+    manageRow.className = 'dc-pp-row dc-pp-action';
+    manageRow.setAttribute('role', 'menuitem');
+    const manageName = document.createElement('span');
+    manageName.className = 'dc-pp-name';
+    manageName.textContent = 'Manage Presets';
+    manageRow.appendChild(manageName);
+    manageRow.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePresetsPopover();
+      openPresetsModal();
+    });
+
+    actionsWrap.append(saveRow, manageRow);
+    pop.append(listWrap, actionsWrap);
+
+    const onDocMouseDown = (e) => {
+      if (!pop.contains(e.target) && !btnEl.contains(e.target)) {
+        closePresetsPopover();
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closePresetsPopover();
+        btnEl.focus();
+      }
+    };
+    const cleanup = () => {
+      btnEl.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('mousedown', onDocMouseDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      const el = document.getElementById(PRESETS_POPOVER_ID);
+      if (el) el.remove();
+    };
+    activePresetsPopoverCleanup = cleanup;
+
+    document.addEventListener('mousedown', onDocMouseDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.body.appendChild(pop);
+  }
+
+  function openSavePresetModal(editingPreset = null) {
+    ensureButtonStyles();
+    closeModal();
+    closeStagePopover();
+    closePresetsPopover();
+
+    const isEditing = Boolean(editingPreset && editingPreset.id);
+    const triggerEl = document.getElementById(PRESETS_BTN_ID);
+    let modalAlive = true;
+    let snapshot = isEditing
+      ? {
+          filters: editingPreset.filters || {},
+          activeFilters: Array.isArray(editingPreset.activeFilters) ? editingPreset.activeFilters : [],
+          excludedStages: normalizeExcludedStages(
+            editingPreset.excludedStages ?? editingPreset.stageExclusions
+          )
+        }
+      : null;
+
+    const backdrop = document.createElement('div');
+    backdrop.id = PRESETS_MODAL_ID;
+    backdrop.className = 'dc-native-presets';
+
+    const dialog = document.createElement('section');
+    dialog.className = 'dc-preset-dialog';
+    dialog.dataset.mode = 'save';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', isEditing ? 'Edit Preset' : 'Save Filters');
+
+    const header = document.createElement('header');
+    header.className = 'dc-preset-header';
+    const heading = document.createElement('h2');
+    heading.textContent = isEditing ? 'Edit Preset' : 'Save Filters';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'dc-preset-close';
+    closeBtn.textContent = '✕';
+    closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.addEventListener('click', () => cleanup());
+    header.append(heading, closeBtn);
+
+    const form = document.createElement('form');
+    form.className = 'dc-preset-form';
+
+    const body = document.createElement('div');
+    body.className = 'dc-preset-body';
+
+    const nameLabel = document.createElement('label');
+    nameLabel.setAttribute('for', 'dc-preset-name-input');
+    nameLabel.textContent = 'Preset Name';
+
+    const nameInput = document.createElement('input');
+    nameInput.id = 'dc-preset-name-input';
+    nameInput.type = 'text';
+    nameInput.placeholder = 'e.g. Active 90d Internet';
+    nameInput.maxLength = 64;
+    nameInput.required = true;
+    if (isEditing) nameInput.value = editingPreset.name || '';
+
+    const rollingLabel = document.createElement('label');
+    rollingLabel.setAttribute('for', 'dc-preset-rolling-select');
+    rollingLabel.textContent = 'Date Range Behavior';
+
+    const rollingSelect = document.createElement('select');
+    rollingSelect.id = 'dc-preset-rolling-select';
+    for (const opt of ROLLING_DATE_OPTIONS) {
+      const optionEl = document.createElement('option');
+      optionEl.value = opt.value;
+      optionEl.textContent = opt.value === 'keep' ? 'Keep current dates' : opt.label;
+      rollingSelect.appendChild(optionEl);
+    }
+    if (isEditing && editingPreset.rollingDate) {
+      rollingSelect.value = editingPreset.rollingDate;
+    }
+
+    const summaryHead = document.createElement('div');
+    summaryHead.className = 'dc-preset-summary-head';
+
+    const summaryLabel = document.createElement('label');
+    summaryLabel.textContent = 'Active Filters';
+    summaryHead.appendChild(summaryLabel);
+
+    let captureBtn = null;
+    if (isEditing) {
+      captureBtn = document.createElement('button');
+      captureBtn.type = 'button';
+      captureBtn.className = 'dc-preset-link-btn';
+      captureBtn.textContent = 'Use current page filters';
+      summaryHead.appendChild(captureBtn);
+    }
+
+    const summaryList = document.createElement('dl');
+    summaryList.className = 'dc-preset-summary';
+
+    const errorEl = document.createElement('p');
+    errorEl.className = 'dc-preset-error';
+    errorEl.setAttribute('role', 'alert');
+
+    const renderSummary = () => {
+      summaryList.replaceChildren();
+      if (!snapshot) {
+        const dt = document.createElement('dt');
+        dt.textContent = 'Status';
+        const dd = document.createElement('dd');
+        dd.textContent = 'Loading filters…';
+        summaryList.append(dt, dd);
+        return;
+      }
+      const rows = buildPresetDetailRows({
+        filters: snapshot.filters,
+        activeFilters: snapshot.activeFilters,
+        rollingDate: rollingSelect.value || 'keep',
+        excludedStages: snapshot.excludedStages
+      });
+      if (rows.length === 0) {
+        const dt = document.createElement('dt');
+        dt.textContent = 'Filters';
+        const dd = document.createElement('dd');
+        dd.textContent = 'All leads (no active filters)';
+        summaryList.append(dt, dd);
+        return;
+      }
+      for (const r of rows) {
+        const dt = document.createElement('dt');
+        dt.textContent = r.category;
+        const dd = document.createElement('dd');
+        dd.textContent = r.text;
+        summaryList.append(dt, dd);
+      }
+    };
+
+    const loadCurrentPageFilters = () => {
+      if (!hasValidRuntime()) {
+        errorEl.textContent = 'Extension was updated — refresh this DriveCentric tab to reconnect.';
+        return;
+      }
+      if (captureBtn) captureBtn.disabled = true;
+      chrome.runtime
+        .sendMessage({ type: 'DC_GET_PIPELINE_FILTERS' })
+        .then((res) => {
+          if (!modalAlive) return;
+          if (!res?.ok) {
+            errorEl.textContent = res?.error || 'Could not read current Leads filters.';
+            return;
+          }
+          errorEl.textContent = '';
+          snapshot = {
+            filters: res.result?.filters || {},
+            activeFilters: Array.isArray(res.result?.activeFilters) ? res.result.activeFilters : [],
+            excludedStages: [...activeExcludedStages]
+          };
+          saveBtn.disabled = false;
+          renderSummary();
+        })
+        .catch(() => {
+          if (!modalAlive) return;
+          errorEl.textContent = 'Could not read current Leads filters — refresh this tab.';
+        })
+        .finally(() => {
+          if (modalAlive && captureBtn) captureBtn.disabled = false;
+        });
+    };
+
+    if (captureBtn) {
+      captureBtn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        loadCurrentPageFilters();
+      });
+    }
+
+    rollingSelect.addEventListener('change', renderSummary);
+    renderSummary();
+
+    body.append(nameLabel, nameInput, rollingLabel, rollingSelect, summaryHead, summaryList, errorEl);
+
+    const footer = document.createElement('footer');
+    footer.className = 'dc-preset-footer';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'dc-preset-secondary';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', () => {
+      if (isEditing) {
+        openPresetsModal();
+      } else {
+        cleanup();
+      }
+    });
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'dc-preset-primary';
+    saveBtn.textContent = 'Save';
+    saveBtn.disabled = !isEditing;
+
+    footer.append(cancelBtn, saveBtn);
+    form.append(body, footer);
+    dialog.append(header, form);
+    backdrop.appendChild(dialog);
+
+    const onEsc = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanup();
+      }
+    };
+    const cleanup = () => {
+      modalAlive = false;
+      activeModalCleanup = null;
+      document.removeEventListener('keydown', onEsc, true);
+      const existing = document.getElementById(PRESETS_MODAL_ID);
+      if (existing) existing.remove();
+      if (triggerEl?.isConnected) triggerEl.focus();
+    };
+    activeModalCleanup = cleanup;
+
+    backdrop.addEventListener('mousedown', (e) => {
+      if (e.target === backdrop) cleanup();
+    });
+    document.addEventListener('keydown', onEsc, true);
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!e.isTrusted) return;
+      errorEl.textContent = '';
+      const name = nameInput.value.trim();
+      if (!name) {
+        errorEl.textContent = 'Enter a preset name.';
+        nameInput.focus();
+        return;
+      }
+      if (!snapshot) {
+        errorEl.textContent = 'Still loading active filters…';
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const prevPresets = [...savedFilterPresets];
+        if (isEditing) {
+          savedFilterPresets = savedFilterPresets.map((p) =>
+            p.id === editingPreset.id
+              ? {
+                  ...p,
+                  name,
+                  filters: snapshot.filters || {},
+                  activeFilters: Array.isArray(snapshot.activeFilters) ? snapshot.activeFilters : [],
+                  rollingDate: rollingSelect.value || 'keep',
+                  excludedStages: [...snapshot.excludedStages]
+                }
+              : p
+          );
+          const ok = await saveFilterPresets();
+          if (!ok) {
+            savedFilterPresets = prevPresets;
+            errorEl.textContent = 'Could not save preset to browser storage (quota or permission error).';
+            saveBtn.disabled = false;
+            return;
+          }
+          openPresetsModal();
+          showBanner(`Updated preset "${name}".`, 'success', { durationMs: 3000 });
+        } else {
+          if (savedFilterPresets.length >= MAX_SAVED_PRESETS) {
+            const exists = savedFilterPresets.some((p) => p.name.toLowerCase() === name.toLowerCase());
+            if (!exists) {
+              errorEl.textContent = `Maximum of ${MAX_SAVED_PRESETS} presets reached. Delete one in Manage Presets first.`;
+              saveBtn.disabled = false;
+              return;
+            }
+          }
+          const preset = {
+            id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name,
+            filters: snapshot.filters || {},
+            activeFilters: Array.isArray(snapshot.activeFilters) ? snapshot.activeFilters : [],
+            rollingDate: rollingSelect.value || 'keep',
+            excludedStages: [...snapshot.excludedStages],
+            hiddenInMenu: false,
+            createdAt: new Date().toISOString()
+          };
+          savedFilterPresets = [
+            preset,
+            ...savedFilterPresets.filter((p) => p.name.toLowerCase() !== name.toLowerCase())
+          ];
+          const ok = await saveFilterPresets();
+          if (!ok) {
+            savedFilterPresets = prevPresets;
+            errorEl.textContent = 'Could not save preset to browser storage (quota or permission error).';
+            saveBtn.disabled = false;
+            return;
+          }
+          cleanup();
+          showBanner(`Saved preset "${name}".`, 'success', { durationMs: 3000 });
+        }
+      } catch {
+        errorEl.textContent = 'Could not save preset — refresh this tab and try again.';
+        saveBtn.disabled = false;
+      }
+    });
+
+    document.body.appendChild(backdrop);
+    nameInput.focus();
+    if (isEditing) nameInput.select();
+
+    if (!isEditing) {
+      loadCurrentPageFilters();
+    }
+  }
+
+  function openPresetsModal() {
+    ensureButtonStyles();
+    closeModal();
+    closeStagePopover();
+    closePresetsPopover();
+
+    const triggerEl = document.getElementById(PRESETS_BTN_ID);
+
+    const backdrop = document.createElement('div');
+    backdrop.id = PRESETS_MODAL_ID;
+    backdrop.className = 'dc-native-presets';
+
+    const dialog = document.createElement('section');
+    dialog.className = 'dc-preset-dialog';
+    dialog.dataset.mode = 'manage';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', 'Manage Presets');
+
+    const header = document.createElement('header');
+    header.className = 'dc-preset-header';
+    const heading = document.createElement('h2');
+    heading.textContent = 'Manage Presets';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'dc-preset-close';
+    closeBtn.textContent = '✕';
+    closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.addEventListener('click', () => cleanup());
+    header.append(heading, closeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'dc-preset-body dc-manage-body';
+
+    // 1. Saved Presets List
+    const listSec = document.createElement('div');
+    listSec.className = 'dc-pm-section';
+    const listLabel = document.createElement('div');
+    listLabel.className = 'dc-pm-section-title';
+    listLabel.textContent = 'Saved Presets';
+    const listWrap = document.createElement('div');
+    listWrap.className = 'dc-pm-list';
+
+    let dragPresetId = null;
+
+    function clearDropIndicators() {
+      listWrap.querySelectorAll('.dc-pm-item').forEach((el) => {
+        el.classList.remove('is-drop-before', 'is-drop-after', 'is-dragging');
+      });
+    }
+
+    function renderPresetsList() {
+      listWrap.replaceChildren();
+      if (!savedFilterPresets.length) {
+        const empty = document.createElement('div');
+        empty.className = 'dc-preset-hint';
+        empty.textContent = 'No saved presets yet. Set your DriveCentric filters, then click Save Filters.';
+        listWrap.appendChild(empty);
+        return;
+      }
+
+      for (const preset of savedFilterPresets) {
+        const item = document.createElement('div');
+        item.className = preset.hiddenInMenu ? 'dc-pm-item is-hidden-in-menu' : 'dc-pm-item';
+        item.draggable = true;
+        item.dataset.presetId = preset.id;
+
+        item.addEventListener('dragstart', (e) => {
+          if (!e.isTrusted || (e.target instanceof Element && e.target.closest('button'))) {
+            e.preventDefault();
+            return;
+          }
+          dragPresetId = preset.id;
+          item.classList.add('is-dragging');
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', preset.id);
+          }
+        });
+
+        item.addEventListener('dragover', (e) => {
+          if (!dragPresetId || dragPresetId === preset.id) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+          const rect = item.getBoundingClientRect();
+          const dropAfter = e.clientY > rect.top + rect.height / 2;
+          listWrap.querySelectorAll('.dc-pm-item').forEach((el) => {
+            if (el !== item) el.classList.remove('is-drop-before', 'is-drop-after');
+          });
+          item.classList.toggle('is-drop-before', !dropAfter);
+          item.classList.toggle('is-drop-after', dropAfter);
+        });
+
+        item.addEventListener('dragleave', () => {
+          item.classList.remove('is-drop-before', 'is-drop-after');
+        });
+
+        item.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          if (!e.isTrusted || !dragPresetId || dragPresetId === preset.id) {
+            clearDropIndicators();
+            return;
+          }
+          const rect = item.getBoundingClientRect();
+          const dropAfter = e.clientY > rect.top + rect.height / 2;
+          const fromIdx = savedFilterPresets.findIndex((p) => p.id === dragPresetId);
+          const toIdx = savedFilterPresets.findIndex((p) => p.id === preset.id);
+          dragPresetId = null;
+          clearDropIndicators();
+          if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+
+          const next = [...savedFilterPresets];
+          const [moved] = next.splice(fromIdx, 1);
+          const insertIdx =
+            fromIdx < toIdx ? (dropAfter ? toIdx : toIdx - 1) : dropAfter ? toIdx + 1 : toIdx;
+          next.splice(insertIdx, 0, moved);
+          savedFilterPresets = next;
+          await saveFilterPresets();
+          renderPresetsList();
+        });
+
+        item.addEventListener('dragend', () => {
+          dragPresetId = null;
+          clearDropIndicators();
+        });
+
+        const info = document.createElement('div');
+        info.className = 'dc-pm-item-info';
+
+        const pName = document.createElement('div');
+        pName.className = 'dc-pm-item-name';
+        pName.textContent = preset.name;
+
+        const meta = document.createElement('div');
+        meta.className = 'dc-pm-item-meta';
+        const rows = buildPresetDetailRows(preset);
+        meta.textContent =
+          rows.length > 0 ? rows.map((r) => r.text).join(' · ') : 'All leads';
+        info.append(pName, meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'dc-pm-item-actions';
+
+        const applyBtn = document.createElement('button');
+        applyBtn.type = 'button';
+        applyBtn.className = 'dc-preset-primary dc-preset-sm';
+        applyBtn.textContent = 'Apply';
+        applyBtn.addEventListener('click', async (e) => {
+          if (!e.isTrusted) return;
+          applyBtn.disabled = true;
+          try {
+            const ok = await applySavedPreset(preset);
+            if (ok) cleanup();
+          } finally {
+            applyBtn.disabled = false;
+          }
+        });
+
+        const visBtn = document.createElement('button');
+        visBtn.type = 'button';
+        visBtn.className = preset.hiddenInMenu ? 'dc-preset-icon-btn is-muted' : 'dc-preset-icon-btn';
+        visBtn.setAttribute(
+          'aria-label',
+          preset.hiddenInMenu ? `Show ${preset.name} in dropdown` : `Hide ${preset.name} from dropdown`
+        );
+        visBtn.setAttribute('aria-pressed', String(!preset.hiddenInMenu));
+        visBtn.appendChild(
+          createSvgIcon(preset.hiddenInMenu ? FA_EYE_SLASH_D : FA_EYE_D, preset.hiddenInMenu ? '0 0 640 512' : '0 0 576 512')
+        );
+        visBtn.addEventListener('click', async (e) => {
+          if (!e.isTrusted) return;
+          preset.hiddenInMenu = !preset.hiddenInMenu;
+          await saveFilterPresets();
+          renderPresetsList();
+        });
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'dc-preset-icon-btn';
+        editBtn.setAttribute('aria-label', `Edit ${preset.name}`);
+        editBtn.appendChild(createSvgIcon(FA_PEN_D, '0 0 512 512'));
+        editBtn.addEventListener('click', (e) => {
+          if (!e.isTrusted) return;
+          openSavePresetModal(preset);
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'dc-preset-close';
+        delBtn.textContent = '✕';
+        delBtn.setAttribute('aria-label', `Delete ${preset.name}`);
+        delBtn.addEventListener('click', async (e) => {
+          if (!e.isTrusted) return;
+          savedFilterPresets = savedFilterPresets.filter((p) => p.id !== preset.id);
+          await saveFilterPresets();
+          renderPresetsList();
+        });
+
+        actions.append(applyBtn, visBtn, editBtn, delBtn);
+        item.append(info, actions);
+        listWrap.appendChild(item);
+      }
+    }
+
+    renderPresetsList();
+    listSec.append(listLabel, listWrap);
+
+    // 2. Quick Date Range
+    const dateSec = document.createElement('div');
+    dateSec.className = 'dc-pm-section';
+    const dateLabel = document.createElement('div');
+    dateLabel.className = 'dc-pm-section-title';
+    dateLabel.textContent = 'Quick Date Range';
+    const dateChipsRow = document.createElement('div');
+    dateChipsRow.className = 'dc-pm-chips';
+
+    for (const { value, label } of QUICK_DATE_CHIPS) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'dc-pm-chip';
+      chip.textContent = label;
+      chip.addEventListener('click', async (e) => {
+        if (!e.isTrusted) return;
+        if (!hasValidRuntime()) {
+          showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
+          return;
+        }
+        chip.disabled = true;
+        try {
+          const res = await chrome.runtime.sendMessage({
+            type: 'DC_APPLY_PIPELINE_FILTERS',
+            dateOnly: true,
+            rollingDate: value
+          });
+          if (!res?.ok) {
+            showBanner(res?.error || 'Could not update date filter.', 'warn');
+          } else {
+            showBanner(
+              value === 'clear' ? 'Cleared date filter.' : `Applied date range: ${label}.`,
+              'success',
+              { durationMs: 3000 }
+            );
+            cleanup();
+          }
+        } catch {
+          showBanner('Could not reach DriveCentric tab — refresh to reconnect.', 'warn');
+        } finally {
+          chip.disabled = false;
+        }
+      });
+      dateChipsRow.appendChild(chip);
+    }
+    dateSec.append(dateLabel, dateChipsRow);
+
+    body.append(listSec, dateSec);
+
+    const footer = document.createElement('footer');
+    footer.className = 'dc-preset-footer';
+
+    const doneBtn = document.createElement('button');
+    doneBtn.type = 'button';
+    doneBtn.className = 'dc-preset-secondary';
+    doneBtn.textContent = 'Close';
+    doneBtn.addEventListener('click', () => cleanup());
+
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'dc-preset-primary';
+    newBtn.textContent = 'Save Filters';
+    newBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      openSavePresetModal();
+    });
+
+    footer.append(doneBtn, newBtn);
+    dialog.append(header, body, footer);
+    backdrop.appendChild(dialog);
+
+    const onEsc = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanup();
+      }
+    };
+    const cleanup = () => {
+      activeModalCleanup = null;
+      document.removeEventListener('keydown', onEsc, true);
+      const existing = document.getElementById(PRESETS_MODAL_ID);
+      if (existing) existing.remove();
+      if (triggerEl?.isConnected) triggerEl.focus();
+    };
+    activeModalCleanup = cleanup;
+
+    backdrop.addEventListener('mousedown', (e) => {
+      if (e.target === backdrop) cleanup();
+    });
+    document.addEventListener('keydown', onEsc, true);
+
+    document.body.appendChild(backdrop);
+  }
+
   const BTN_STYLE_ID = 'dc-export-btn-styles';
 
   function ensureButtonStyles() {
@@ -1558,13 +3300,778 @@
     style.id = BTN_STYLE_ID;
     style.dataset.dcBridgeVersion = BRIDGE_VERSION;
     style.textContent = `
+      #${PRESETS_BTN_ID} {
+        height: 36px;
+        min-width: 0 !important;
+        margin: 0 6px 0 0;
+        padding: 0 12px !important;
+        border: 0;
+        border-radius: 4px !important;
+        background: transparent;
+        color: var(--color-text, #ffffff) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 16px !important;
+        font-weight: 600 !important;
+        letter-spacing: normal !important;
+        line-height: 1 !important;
+        text-transform: none !important;
+        cursor: pointer;
+        white-space: nowrap;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        transition: background-color 140ms ease;
+      }
+      #${PRESETS_BTN_ID}:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      #${PRESETS_BTN_ID}:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: -2px;
+      }
+      #${PRESETS_POPOVER_ID} {
+        position: fixed;
+        z-index: 2147483645;
+        width: 310px;
+        border: 0;
+        border-radius: 8px;
+        background-color: var(--color-modal-background, #2A2C32);
+        box-shadow: 0 24px 38px 3px rgba(0, 0, 0, 0.14);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif;
+        color: var(--color-text-dropdown, #FCFCFC);
+        box-sizing: border-box;
+        overflow: hidden;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+      #${PRESETS_POPOVER_ID} *, #${PRESETS_POPOVER_ID} *::before, #${PRESETS_POPOVER_ID} *::after {
+        box-sizing: border-box;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-list {
+        max-height: 288px;
+        overflow-y: auto;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-empty {
+        padding: 14px 16px;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 14px !important;
+        font-weight: 500 !important;
+        color: var(--color-text-lighter, #9B9B9B);
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-actions {
+        border-top: 1px solid var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-row {
+        position: relative;
+        width: 100%;
+        height: 44px;
+        min-height: 44px;
+        min-width: 0 !important;
+        margin: 0;
+        padding: 0 16px !important;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        cursor: pointer;
+        text-align: left;
+        transition: background-color 120ms ease;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-row + .dc-pp-row::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 16px;
+        right: 16px;
+        height: 1px;
+        background: var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+        pointer-events: none;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-row:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-row:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: -2px;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-name {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 16px !important;
+        font-weight: 600 !important;
+        line-height: 1.25 !important;
+        letter-spacing: normal !important;
+        text-transform: none !important;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-action .dc-pp-name {
+        font-weight: 500 !important;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-preset {
+        height: auto;
+        min-height: 54px;
+        padding: 10px 16px !important;
+        flex-direction: column;
+        align-items: flex-start;
+        justify-content: center;
+        gap: 4px;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-preset .dc-pp-name {
+        width: 100%;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-sub {
+        width: 100%;
+        display: flex;
+        flex-wrap: nowrap;
+        overflow: hidden;
+        align-items: center;
+        gap: 10px;
+        color: var(--color-text-lighter, #9B9B9B) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 12px !important;
+        font-weight: 500 !important;
+        line-height: 1.3 !important;
+        letter-spacing: normal !important;
+        text-transform: none !important;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-sub-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+      #${PRESETS_POPOVER_ID} .dc-pp-sub-item svg {
+        width: 11px;
+        height: 11px;
+        flex-shrink: 0;
+        opacity: 0.82;
+        display: block;
+      }
+      #${PRESETS_MODAL_ID}.dc-native-presets {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483646;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        background: var(--color-overlay, rgba(0, 0, 0, 0.66));
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+      #${PRESETS_MODAL_ID}.dc-native-presets *,
+      #${PRESETS_MODAL_ID}.dc-native-presets *::before,
+      #${PRESETS_MODAL_ID}.dc-native-presets *::after {
+        box-sizing: border-box;
+      }
+      .dc-native-presets .dc-preset-dialog {
+        width: min(440px, 100%);
+        max-height: calc(100dvh - 48px);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        border: 1px solid var(--color-border, #36383F);
+        border-radius: 8px;
+        background: var(--color-modal-background, #2A2C32);
+        box-shadow: 0 24px 38px 3px rgba(0, 0, 0, 0.24);
+      }
+      .dc-native-presets .dc-preset-dialog[data-mode="manage"] {
+        width: min(580px, 100%);
+      }
+      .dc-native-presets .dc-preset-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        min-height: 60px;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--color-border, #36383F);
+      }
+      .dc-native-presets h2 {
+        margin: 0;
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 18px !important;
+        font-weight: 600 !important;
+        line-height: 24px !important;
+      }
+      .dc-native-presets .dc-preset-form {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
+      .dc-native-presets .dc-preset-body {
+        display: grid;
+        gap: 10px;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 18px 20px;
+      }
+      .dc-native-presets .dc-manage-body {
+        gap: 18px;
+      }
+      .dc-native-presets label,
+      .dc-native-presets .dc-pm-section-title {
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+        line-height: 18px !important;
+      }
+      .dc-native-presets input,
+      .dc-native-presets select {
+        width: 100%;
+        height: 40px;
+        padding: 0 12px;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 6px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 14px !important;
+        font-weight: 500 !important;
+        outline: none;
+      }
+      .dc-native-presets input::placeholder {
+        color: var(--color-input-placeholder, #8B909C);
+      }
+      .dc-native-presets option {
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+      }
+      .dc-native-presets .dc-preset-summary {
+        display: grid;
+        grid-template-columns: 104px minmax(0, 1fr);
+        gap: 6px 12px;
+        max-height: 150px;
+        overflow-y: auto;
+        margin: 0;
+        padding: 12px;
+        border: 1px solid var(--color-border, #36383F);
+        border-radius: 6px;
+        background: var(--color-background-subtle, #36383F);
+        font-size: 13px;
+        line-height: 18px;
+      }
+      .dc-native-presets dt {
+        color: var(--color-text-lighter, #9B9B9B);
+        font-weight: 500;
+      }
+      .dc-native-presets dd {
+        margin: 0;
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .dc-native-presets .dc-preset-hint {
+        margin: 0;
+        color: var(--color-text-lighter, #9B9B9B);
+        font-size: 13px;
+        line-height: 18px;
+      }
+      .dc-native-presets .dc-preset-error {
+        margin: 0;
+        color: var(--color-red, #FF4C5C);
+        font-size: 13px;
+        font-weight: 500;
+      }
+      .dc-native-presets .dc-preset-error:empty {
+        display: none;
+      }
+      .dc-native-presets .dc-preset-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 14px 20px;
+        border-top: 1px solid var(--color-border, #36383F);
+      }
+      .dc-native-presets button {
+        height: 40px;
+        min-height: 40px;
+        min-width: 0 !important;
+        padding: 0 20px !important;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 15px !important;
+        font-weight: 600 !important;
+        line-height: 1 !important;
+        letter-spacing: normal !important;
+        text-transform: none !important;
+        cursor: pointer;
+        transition: background-color 140ms ease;
+      }
+      .dc-native-presets .dc-preset-secondary {
+        background: var(--color-background-subtle, #36383F);
+      }
+      .dc-native-presets .dc-preset-secondary:hover {
+        background: var(--color-list-item-dark-hover, #474A52);
+      }
+      .dc-native-presets .dc-preset-primary {
+        background: var(--color-button-ui, #4E3C81);
+        color: var(--color-primary-button-text, #FCFCFC) !important;
+      }
+      .dc-native-presets .dc-preset-primary:hover {
+        background: var(--color-primary-hover, #5A469B);
+      }
+      .dc-native-presets .dc-preset-sm {
+        height: 34px;
+        min-height: 34px;
+        padding: 0 14px !important;
+        font-size: 13px !important;
+      }
+      .dc-native-presets .dc-preset-close {
+        width: 34px;
+        height: 34px;
+        min-height: 34px;
+        padding: 0 !important;
+        border-radius: 6px;
+        color: var(--color-text-lighter, #9B9B9B) !important;
+        display: inline-grid;
+        place-items: center;
+      }
+      .dc-native-presets .dc-preset-close:hover {
+        background: var(--color-list-item-hover, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      .dc-native-presets .dc-preset-icon-btn {
+        width: 34px;
+        height: 34px;
+        min-height: 34px;
+        padding: 0 !important;
+        border-radius: 6px;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        display: inline-grid;
+        place-items: center;
+      }
+      .dc-native-presets .dc-preset-icon-btn svg {
+        width: 15px;
+        height: 15px;
+        display: block;
+      }
+      .dc-native-presets .dc-preset-icon-btn.is-muted {
+        color: var(--color-text-lighter, #9B9B9B) !important;
+        opacity: 0.7;
+      }
+      .dc-native-presets .dc-preset-icon-btn:hover {
+        background: var(--color-list-item-hover, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        opacity: 1;
+      }
+      .dc-native-presets .dc-preset-summary-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .dc-native-presets .dc-preset-link-btn {
+        height: 28px;
+        min-height: 28px;
+        padding: 0 8px !important;
+        font-size: 12px !important;
+        color: var(--color-primary-bright, #9E8CF2) !important;
+      }
+      .dc-native-presets .dc-preset-link-btn:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      .dc-native-presets :is(button, input, select):focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: 2px;
+      }
+      .dc-native-presets button:disabled {
+        opacity: 0.5;
+        cursor: default;
+        pointer-events: none;
+      }
+      .dc-native-presets .dc-pm-section {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .dc-native-presets .dc-pm-list {
+        display: flex;
+        flex-direction: column;
+      }
+      .dc-native-presets .dc-pm-item {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 12px 4px;
+        border: 0;
+        border-bottom: 1px solid var(--color-border, #36383F);
+        border-radius: 0;
+        background: transparent;
+        user-select: none;
+        transition: opacity 120ms ease;
+      }
+      .dc-native-presets .dc-pm-item.is-hidden-in-menu .dc-pm-item-info {
+        opacity: 0.5;
+      }
+      .dc-native-presets .dc-pm-item.is-dragging {
+        opacity: 0.4;
+      }
+      .dc-native-presets .dc-pm-item.is-drop-before::before {
+        content: '';
+        position: absolute;
+        top: -1px;
+        left: 0;
+        right: 0;
+        height: 2px;
+        background: var(--color-primary-bright, #7864AF);
+        border-radius: 2px;
+        pointer-events: none;
+      }
+      .dc-native-presets .dc-pm-item.is-drop-after::after {
+        content: '';
+        position: absolute;
+        bottom: -1px;
+        left: 0;
+        right: 0;
+        height: 2px;
+        background: var(--color-primary-bright, #7864AF);
+        border-radius: 2px;
+        pointer-events: none;
+      }
+      .dc-native-presets .dc-pm-item:last-child {
+        border-bottom: 0;
+      }
+      .dc-native-presets .dc-pm-item-info {
+        flex: 1;
+        min-width: 0;
+        cursor: grab;
+      }
+      .dc-native-presets .dc-pm-item-info:active {
+        cursor: grabbing;
+      }
+      .dc-native-presets .dc-pm-item-name {
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-size: 15px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .dc-native-presets .dc-pm-item-meta {
+        margin-top: 3px;
+        color: var(--color-text-lighter, #9B9B9B);
+        font-size: 12px;
+        line-height: 18px;
+      }
+      .dc-native-presets .dc-pm-item-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .dc-native-presets .dc-pm-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .dc-native-presets .dc-pm-chip {
+        height: 34px;
+        min-height: 34px;
+        padding: 0 12px !important;
+        border-radius: 6px;
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+      }
+      .dc-native-presets .dc-pm-chip:hover {
+        background: var(--color-list-item-dark-hover, #474A52);
+      }
+      #${STAGE_PILL_ID} {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        height: var(--dc-chip-h, 36px);
+        margin-top: var(--dc-chip-mt, 0px);
+        margin-bottom: var(--dc-chip-mb, 0px);
+        margin-right: var(--dc-chip-mr, 5px);
+        padding: 0 var(--dc-chip-pr, 16px) 0 var(--dc-chip-pl, 16px);
+        border: 0;
+        border-radius: var(--dc-chip-radius, 4px);
+        background: var(--color-primary-active, #362D75);
+        color: var(--color-primary-button-text, #FCFCFC);
+        white-space: nowrap;
+        vertical-align: middle;
+        box-sizing: border-box;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        transition: background-color 140ms ease;
+      }
+      #${STAGE_PILL_ID}:hover {
+        background: var(--color-primary, #453888);
+      }
+      #${STAGE_PILL_ID} > .dc-stage-pill-main {
+        height: 100%;
+        min-width: 0;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent !important;
+        color: inherit !important;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+      }
+      #${STAGE_PILL_ID} .dc-stage-pill-main,
+      #${STAGE_PILL_ID} .dc-stage-pill-label {
+        font-family: var(--dc-chip-ff, Montserrat, Roboto, 'Helvetica Neue', sans-serif) !important;
+        font-size: var(--dc-chip-fs, 14px) !important;
+        font-weight: var(--dc-chip-fw, 600) !important;
+        letter-spacing: var(--dc-chip-ls, normal) !important;
+        line-height: 1 !important;
+        text-transform: none !important;
+      }
+      #${STAGE_PILL_ID} > .dc-stage-pill-main:focus-visible {
+        outline: 2px solid #c4b5fd;
+        outline-offset: 2px;
+        border-radius: 2px;
+      }
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear {
+        width: var(--dc-chip-ico, 16px);
+        height: var(--dc-chip-ico, 16px);
+        min-width: 0;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent !important;
+        color: var(--color-primary-button-text, #FCFCFC) !important;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 var(--dc-chip-ico, 16px);
+        transition: opacity 120ms ease;
+      }
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear:hover {
+        opacity: 0.88;
+      }
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear:focus-visible {
+        outline: 2px solid #c4b5fd;
+        outline-offset: 2px;
+        border-radius: 999px;
+      }
+      #${STAGE_POPOVER_ID} {
+        position: fixed;
+        z-index: 2147483645;
+        width: 330px;
+        border: 0;
+        border-radius: 8px;
+        background-color: var(--color-modal-background, #2A2C32);
+        box-shadow: 0 24px 38px 3px rgba(0, 0, 0, 0.14);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif;
+        color: var(--color-text-dropdown, #FCFCFC);
+        box-sizing: border-box;
+        overflow: hidden;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+      #${STAGE_POPOVER_ID} *, #${STAGE_POPOVER_ID} *::before, #${STAGE_POPOVER_ID} *::after {
+        box-sizing: border-box;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-content {
+        display: flex;
+        flex-direction: column;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-list {
+        overflow: hidden;
+        max-height: none;
+      }
+      @media (max-height: 590px) {
+        #${STAGE_POPOVER_ID} .dc-sp-list {
+          max-height: calc(100vh - var(--dc-sp-top, 120px) - 110px);
+          overflow-y: auto;
+        }
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-row {
+        position: relative;
+        width: 100%;
+        height: clamp(36px, calc((100vh - var(--dc-sp-top, 120px) - 72px) / 11), 48px);
+        min-height: 0;
+        margin: 0;
+        padding: 0 16px;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        cursor: pointer;
+        text-align: left;
+        transition: background-color 120ms ease;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-row + .dc-sp-row::before,
+      #${STAGE_POPOVER_ID} .dc-sp-list > .dc-sp-row:first-child::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 16px;
+        right: 16px;
+        height: 1px;
+        background: var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+        pointer-events: none;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-row:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-row:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: -2px;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-name {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 16px !important;
+        font-weight: 600 !important;
+        line-height: 1.25 !important;
+        letter-spacing: normal !important;
+        text-transform: none !important;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-checkbox {
+        width: 20px;
+        height: 20px;
+        border: 0;
+        background: transparent;
+        color: var(--color-border-dropdown, #474A52);
+        display: inline-grid;
+        place-items: center;
+        flex: 0 0 20px;
+        transition: color 120ms ease;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-checkbox svg {
+        display: block;
+        width: 20px;
+        height: 20px;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-checkbox.checked {
+        color: var(--dc-theme-primary-default, var(--color-button-ui-inverted, #624BA1));
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-checkbox.checked svg {
+        background: var(--color-primary-button-text, #FCFCFC);
+        border-radius: 3px;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-footer {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 14px 16px;
+        border-top: 1px solid var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+        background: transparent;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-btn {
+        height: 40px;
+        min-height: 40px;
+        min-width: 0 !important;
+        padding: 0 20px !important;
+        border: 0;
+        border-radius: 6px;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 16px !important;
+        font-weight: 600 !important;
+        line-height: 1 !important;
+        letter-spacing: normal !important;
+        text-transform: none !important;
+        cursor: pointer;
+        transition: background-color 140ms ease;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-btn--basic {
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-btn--basic:hover {
+        background: var(--color-list-item-dark-hover, #474A52);
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-btn--filled {
+        background: var(--color-button-ui, #4E3C81);
+        color: var(--color-primary-button-text, #FCFCFC) !important;
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-btn--filled:hover {
+        background: var(--color-primary-hover, #5A469B);
+      }
+      #${STAGE_POPOVER_ID} .dc-sp-btn:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: 2px;
+      }
+      #${ADD_FILTER_STAGE_ITEM_ID} {
+        position: relative;
+        width: 100%;
+        height: 48px;
+        padding: 0 16px;
+        border: 0;
+        background: transparent;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 16px !important;
+        font-weight: 600 !important;
+        line-height: 1.25 !important;
+        letter-spacing: normal !important;
+        text-transform: none !important;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        cursor: pointer;
+        text-align: left;
+        box-sizing: border-box;
+        transition: background-color 120ms ease;
+      }
+      #${ADD_FILTER_STAGE_ITEM_ID}::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 16px;
+        right: 16px;
+        height: 1px;
+        background: var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+        pointer-events: none;
+      }
+      #${ADD_FILTER_STAGE_ITEM_ID}:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      #${ADD_FILTER_STAGE_ITEM_ID}:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: -2px;
+      }
       #${EXPORT_GROUP_ID} {
         display: inline-flex;
         align-items: center;
         height: 36px;
         margin-right: 8px;
         border-radius: 4px;
-        border: 1px solid transparent;
+        border: 0;
         background: transparent;
         overflow: hidden;
         transition: background-color 140ms ease;
@@ -1574,34 +4081,39 @@
       }
       #${EXPORT_GROUP_ID} > button {
         height: 36px;
-        border: none;
+        min-width: 0 !important;
+        margin: 0;
+        border: 0;
         border-radius: 0 !important;
         background: transparent;
-        color: var(--color-primary-text, #FCFCFC) !important;
-        font-family: inherit !important;
-        font-size: 14px !important;
-        font-weight: 500 !important;
+        color: var(--color-text, #ffffff) !important;
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif !important;
+        font-size: 16px !important;
+        font-weight: 600 !important;
         letter-spacing: normal !important;
         line-height: 1 !important;
+        text-transform: none !important;
         cursor: pointer;
         white-space: nowrap;
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
         transition: background-color 140ms ease, border-color 140ms ease;
       }
       #${EXPORT_GROUP_ID} > button:hover {
         background: var(--color-list-item-hover, #36383F);
       }
       #${EXPORT_GROUP_ID} > button:focus-visible {
-        outline: 2px solid #93c5fd;
+        outline: 2px solid var(--color-primary-bright, #7864AF);
         outline-offset: -2px;
       }
       #${EXPORT_BTN_ID} {
-        padding: 8px 12px;
+        padding: 0 10px 0 12px !important;
       }
       #${EXPORT_GROUP_ID} > .dc-export-drop-btn {
-        padding: 8px 8px;
+        padding: 0 8px !important;
         border-left: 1px solid transparent;
       }
       #${EXPORT_GROUP_ID}:hover > .dc-export-drop-btn {
@@ -1611,6 +4123,53 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
+  function ensurePresetsButton(anchorParent, insertBeforeNode) {
+    const isLeads = getCurrentViewType() === 'leads';
+    let btn = document.getElementById(PRESETS_BTN_ID);
+    if (!isLeads) {
+      if (btn) btn.remove();
+      closePresetsPopover();
+      return;
+    }
+
+    if (btn && btn.dataset.dcBridgeInstance === BRIDGE_INSTANCE_ID && btn.parentElement === anchorParent) {
+      updatePresetsButtonLabel();
+      return;
+    }
+    if (btn) btn.remove();
+
+    btn = document.createElement('button');
+    btn.id = PRESETS_BTN_ID;
+    btn.type = 'button';
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.dataset.dcBridgeVersion = BRIDGE_VERSION;
+    btn.dataset.dcBridgeInstance = BRIDGE_INSTANCE_ID;
+    btn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openPresetsPopover(btn);
+    });
+
+    anchorParent.insertBefore(btn, insertBeforeNode);
+    updatePresetsButtonLabel();
+    syncStageFilterPill();
+
+    // Reconcile saved stage exclusions on Leads mount (including empty list to clear stale state).
+    if (!stageExclusionsSynced) {
+      const shouldRefresh = countActiveStageExclusions() > 0;
+      applyStageExclusionsToPage(activeExcludedStages, { refresh: shouldRefresh, silent: true }).then((ok) => {
+        if (ok) stageExclusionsSynced = true;
+      });
+    }
+  }
+
+  function isStagePillReady() {
+    if (getCurrentViewType() !== 'leads' || countActiveStageExclusions() === 0) return true;
+    return Boolean(document.getElementById(STAGE_PILL_ID)?.isConnected);
+  }
+
   function ensureExportButton() {
     if (!hasValidRuntime()) return false;
     const existingGroup = document.getElementById(EXPORT_GROUP_ID);
@@ -1618,7 +4177,11 @@
       if (existingGroup.dataset.dcBridgeInstance !== BRIDGE_INSTANCE_ID) {
         existingGroup.remove();
       } else {
-        return true;
+        if (existingGroup.parentElement) {
+          ensurePresetsButton(existingGroup.parentElement, existingGroup);
+        }
+        syncStageFilterPill();
+        return isStagePillReady();
       }
     }
     const anchor = findLeadsHeaderAnchor();
@@ -1635,14 +4198,12 @@
     btn.id = EXPORT_BTN_ID;
     btn.type = 'button';
     btn.textContent = 'Export';
-    btn.title = 'Export all filtered records using your selected columns';
 
     const dropBtn = document.createElement('button');
     dropBtn.type = 'button';
     dropBtn.className = 'dc-export-drop-btn';
     dropBtn.textContent = '▾';
     dropBtn.setAttribute('aria-label', 'Configure export fields');
-    dropBtn.title = 'Choose & reorder export fields';
 
     btn.addEventListener('click', (e) => {
       if (!e.isTrusted) return;
@@ -1661,7 +4222,8 @@
 
     group.append(btn, dropBtn);
     anchor.parentElement.insertBefore(group, anchor);
-    return true;
+    ensurePresetsButton(anchor.parentElement, group);
+    return isStagePillReady();
   }
 
   let scanTimer = null;

@@ -19,6 +19,8 @@ export const DEFAULT_SETTINGS = {
   checkForUpdates: true,
   // Managed-only policy: disable Smart List CSV export when true.
   disableExport: false,
+  // Managed-only policy: disable saved filter presets & stage filtering when true.
+  disableFilterPresets: false,
   // Managed-only policy: optional allowlist of web origins/wildcards for drivecentric:// links.
   allowedLinkOrigins: []
 };
@@ -146,6 +148,10 @@ async function getEffectiveSettings() {
   if (typeof managed.disableExport === 'boolean') {
     settings.disableExport = managed.disableExport;
     lockedKeys.push('disableExport');
+  }
+  if (typeof managed.disableFilterPresets === 'boolean') {
+    settings.disableFilterPresets = managed.disableFilterPresets;
+    lockedKeys.push('disableFilterPresets');
   }
   if (Array.isArray(managed.allowedLinkOrigins)) {
     settings.allowedLinkOrigins = managed.allowedLinkOrigins
@@ -863,6 +869,198 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         args: [{ action: 'detect-active-fields' }]
       });
       return { ok: true, result: results?.[0]?.result || { status: 'ready', activeFields: [] } };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  const KNOWN_STAGE_KEYS = new Set([
+    'lead',
+    'engaged',
+    'snoozed',
+    'visit',
+    'appraisal',
+    'proposal',
+    'sold',
+    'delivered',
+    'dead',
+    'none'
+  ]);
+  const ALLOWED_ROLLING_DATES = new Set([
+    'keep',
+    'today',
+    'last-7d',
+    'last-30d',
+    'last-90d',
+    'last-6m',
+    'this-month',
+    'last-month',
+    'clear'
+  ]);
+  const ALLOWED_FILTER_ARRAY_KEYS = [
+    'stores',
+    'users',
+    'teams',
+    'sources',
+    'makes',
+    'models',
+    'vehicleStatuses',
+    'years',
+    'tags',
+    'customerTags',
+    'mileages',
+    'appointmentType',
+    'appointmentStatus'
+  ];
+
+  const sanitizeExcludedStages = (raw) =>
+    Array.isArray(raw)
+      ? Array.from(
+          new Set(
+            raw
+              .filter((s) => typeof s === 'string')
+              .map((s) => s.trim().toLowerCase())
+              .filter((s) => KNOWN_STAGE_KEYS.has(s))
+          )
+        )
+      : null;
+
+  const sanitizeLegacyExclusions = (raw) =>
+    raw && typeof raw === 'object'
+      ? {
+          dead: Boolean(raw.dead),
+          delivered: Boolean(raw.delivered),
+          snoozed: Boolean(raw.snoozed)
+        }
+      : null;
+
+  const sanitizePipelineFiltersPayload = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const clean = {};
+    for (const key of ALLOWED_FILTER_ARRAY_KEYS) {
+      if (Array.isArray(raw[key])) {
+        clean[key] = raw[key].slice(0, 250);
+      }
+    }
+    if (raw.date && typeof raw.date === 'object') {
+      clean.date = {
+        dateFrom: typeof raw.date.dateFrom === 'string' ? raw.date.dateFrom.slice(0, 64) : null,
+        dateTo: typeof raw.date.dateTo === 'string' ? raw.date.dateTo.slice(0, 64) : null,
+        identifier: typeof raw.date.identifier === 'string' ? raw.date.identifier.slice(0, 48) : 'custom',
+        displayName: typeof raw.date.displayName === 'string' ? raw.date.displayName.slice(0, 64) : ''
+      };
+    }
+    if (raw.appointmentConfirmationStatus !== undefined && raw.appointmentConfirmationStatus !== null) {
+      clean.appointmentConfirmationStatus = raw.appointmentConfirmationStatus;
+    }
+    return clean;
+  };
+
+  if (message.type === 'DC_GET_PIPELINE_FILTERS') {
+    if (!isDriveCentricTopFrameSender(sender)) {
+      sendResponse({ ok: false, error: 'Filter presets are only allowed from a DriveCentric top-level tab.' });
+      return false;
+    }
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableFilterPresets) {
+        return { ok: false, error: 'Filter presets are disabled by your organization.' };
+      }
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, frameIds: [0] },
+        world: 'MAIN',
+        func: executeDriveCentricRequest,
+        args: [{ action: 'get-pipeline-filters' }]
+      });
+      const result = results?.[0]?.result;
+      if (!result || result.status !== 'ready') {
+        return { ok: false, error: result?.detail || 'Leads Smart List filters unavailable.' };
+      }
+      return { ok: true, result };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === 'DC_SET_STAGE_EXCLUSIONS') {
+    if (!isDriveCentricTopFrameSender(sender)) {
+      sendResponse({ ok: false, error: 'Stage filters are only allowed from a DriveCentric top-level tab.' });
+      return false;
+    }
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableFilterPresets) {
+        return { ok: false, error: 'Stage filters are disabled by your organization.' };
+      }
+      const excludedStages = sanitizeExcludedStages(message.excludedStages);
+      const stageExclusions = sanitizeLegacyExclusions(message.stageExclusions);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, frameIds: [0] },
+        world: 'MAIN',
+        func: executeDriveCentricRequest,
+        args: [
+          {
+            action: 'set-stage-exclusions',
+            excludedStages,
+            stageExclusions,
+            refresh: message.refresh !== false
+          }
+        ]
+      });
+      const result = results?.[0]?.result;
+      if (!result || result.status !== 'ready') {
+        return { ok: false, error: result?.detail || 'Leads Smart List unavailable.' };
+      }
+      return { ok: true, result };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === 'DC_APPLY_PIPELINE_FILTERS') {
+    if (!isDriveCentricTopFrameSender(sender)) {
+      sendResponse({ ok: false, error: 'Filter presets are only allowed from a DriveCentric top-level tab.' });
+      return false;
+    }
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableFilterPresets) {
+        return { ok: false, error: 'Filter presets are disabled by your organization.' };
+      }
+      const excludedStages =
+        message.excludedStages !== undefined ? sanitizeExcludedStages(message.excludedStages) : undefined;
+      const stageExclusions =
+        message.stageExclusions !== undefined
+          ? sanitizeLegacyExclusions(message.stageExclusions)
+          : undefined;
+      const rollingDate =
+        typeof message.rollingDate === 'string' && ALLOWED_ROLLING_DATES.has(message.rollingDate)
+          ? message.rollingDate
+          : null;
+      const filters = sanitizePipelineFiltersPayload(message.filters);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, frameIds: [0] },
+        world: 'MAIN',
+        func: executeDriveCentricRequest,
+        args: [
+          {
+            action: 'apply-pipeline-filters',
+            filters,
+            rollingDate,
+            dateOnly: Boolean(message.dateOnly),
+            excludedStages,
+            stageExclusions
+          }
+        ]
+      });
+      const result = results?.[0]?.result;
+      if (!result || result.status !== 'ready') {
+        return { ok: false, error: result?.detail || 'Could not apply filters on this view.' };
+      }
+      return { ok: true, result };
     })()
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));

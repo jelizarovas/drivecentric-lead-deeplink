@@ -151,3 +151,41 @@ test('enterprise security hardening: least-privilege manifest, 3-tier IPC, sessi
   assert.match(macScript, /does not start with "drivecentric:"/);
   assert.match(macScript, /quoted form of \\"--profile-directory=/);
 });
+
+test('filter presets & data-layer stage exclusions: Tier-2 sender guards, RxJS Observable filtering, and zero innerHTML', () => {
+  const bgJs = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+  const bridgeJs = fs.readFileSync(path.join(ROOT, 'extension/content/drivecentric-bridge.js'), 'utf8');
+  const managedSchema = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/managed_schema.json'), 'utf8'));
+
+  // Managed enterprise policy parity
+  assert.ok(managedSchema.properties?.disableFilterPresets, 'managed_schema.json must expose disableFilterPresets');
+  assert.match(bgJs, /disableFilterPresets/);
+  assert.match(bgJs, /KNOWN_STAGE_KEYS/);
+  assert.match(bgJs, /sanitizePipelineFiltersPayload/);
+
+  // Tier-2 guards on all 3 new filter/stage message handlers
+  for (const type of ['DC_GET_PIPELINE_FILTERS', 'DC_SET_STAGE_EXCLUSIONS', 'DC_APPLY_PIPELINE_FILTERS']) {
+    const idx = bgJs.indexOf(`message.type === '${type}'`);
+    assert.ok(idx !== -1, `background.js must handle ${type}`);
+    const slice = bgJs.slice(idx, idx + 360);
+    assert.match(slice, /isDriveCentricTopFrameSender\(sender\)/, `${type} must require DriveCentric top-frame sender`);
+    assert.match(slice, /settings\.disableFilterPresets/, `${type} must honor managed disableFilterPresets policy`);
+  }
+
+  // Data-layer RxJS Observable filtering & export raw-count preservation in drivecentric-main-opener.js
+  assert.match(openerJs, /dcLeadDeeplinkOrigGetSmartListDetailsV1/);
+  assert.match(openerJs, /dcLeadDeeplinkExportRawCountsV1/);
+  assert.match(openerJs, /dcLeadDeeplinkBypassPagerOnceV1/);
+  assert.match(openerJs, /rollbackUnemitted/);
+  assert.match(openerJs, /shouldExcludeLeadItem/);
+  assert.match(openerJs, /\[PipelineView Applied Filters\] Clear Filters/);
+  assert.match(openerJs, /\[PipelineView Applied Filters\] Set Date filter/);
+
+  // UI bridge invariants: Presets button & modal, preset cap, zero innerHTML, trusted click/drag checks
+  assert.match(bridgeJs, /dc-presets-btn/);
+  assert.match(bridgeJs, /dcFilterPresetsV1/);
+  assert.match(bridgeJs, /dcStageExclusionsV1/);
+  assert.match(bridgeJs, /MAX_SAVED_PRESETS/);
+  assert.match(bridgeJs, /if \(!e\.isTrusted \|\| !dragPresetId/);
+  assert.doesNotMatch(bridgeJs, /\.innerHTML\s*=/);
+});

@@ -27,6 +27,11 @@
       "description": "When true, disables bulk CSV export and active-field scanning from DriveCentric Smart Lists.",
       "type": "boolean"
     },
+    "disableFilterPresets": {
+      "title": "Disable Filter Presets & Stage Filtering",
+      "description": "When true, disables saved filter presets and client-side lead stage filtering in DriveCentric.",
+      "type": "boolean"
+    },
     "allowedLinkOrigins": {
       "title": "Allowed Deeplink Source Origins",
       "description": "Optional list of allowed web origins or wildcard patterns (e.g. 'https://app.company.com', 'https://*.internal.example', 'http://localhost:*', 'http://192.168.*:*'). Empty allows any HTTP(S) origin.",
