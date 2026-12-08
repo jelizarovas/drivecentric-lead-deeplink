@@ -106,14 +106,32 @@ Pass a second argument if the extension lives in a non-default Chrome profile (f
 
 To read both values from a live session:
 
-1. Open any lead modal or Smart List in DriveCentric.
-2. Click **Export Lead IDs** (next to `⋮` in the Smart List header) to fetch all filtered leads via DriveCentric's native Angular `getData` service (no scrolling, scales to 30k+ leads) and download a CSV with per-row `storeGuid` and `drivecentric://` links. Click **`▾`** beside it to open the **Export Columns** modal to toggle, drag-reorder, and lock out PII fields (saved automatically).
-3. Or open the extension popup, expand **Tools**, and use **Export visible lead IDs**, **Inspect open lead**, or **Read DriveCentric stores**.
+1. Open any **Leads** or **Appointments** Smart List in DriveCentric and click **Export** (next to `⋮` in the header) — see [Exporting `customerId` & Smart List Data](#exporting-customerid--smart-list-data) below.
+2. Or open the extension popup, expand **Tools**, and use **Export visible lead IDs**, **Inspect open lead**, or **Read DriveCentric stores**.
+
+## Exporting `customerId` & Smart List Data
+
+DriveCentric's built-in exports don't include internal `customerId` UUIDs or `drivecentric://` deeplinks. This extension adds a native **`Export | ▾`** split button beside `⋮` in DriveCentric's Smart List header on both **Leads** and **Appointments** views.
+
+### How it works
+
+1. **Uses DriveCentric's own Angular services (no scrolling, no token scraping):** When you click **Export**, [`extension/shared/drivecentric-main-opener.js`](extension/shared/drivecentric-main-opener.js) runs in the page's `MAIN` world, locates DriveCentric's active Smart List service via `window.getAllAngularTestabilities()`, and queries DriveCentric's signed-in `HttpClient` directly using your currently applied filters, sort order, and date range (`getData` for Leads; `appointmentsService.getAppointments` for Appointments).
+2. **Full-list pagination & deduplication:** Fetches every matching record across pages in batches (up to 500/page for Leads; 100/page with automatic fallback to DriveCentric's native page size for Appointments) without scrolling the virtual table. Rows are deduplicated by `appointmentGuid` / `dealGuid` / `dealId` so customers with multiple deals or appointments are preserved.
+3. **Clean, safe CSV output:** Downloads `drivecentric-leads-YYYY-MM-DD.csv` containing `customerId`, `storeId`, `deeplink` (`drivecentric://lead/<customerId>?storeId=<storeId>`), and any additional non-PII columns you selected. Strips DriveCentric's `0001-01-01T` empty-date sentinels, neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`), and copies the deeplinks to your clipboard (for exports up to 2,000 rows).
+
+### Customizing columns (`▾` → Export Columns)
+
+Click **`▾`** next to **Export** to open the two-column **Export Columns** modal:
+
+- **Active fields only by default:** Scans the current view's first page and hides empty columns automatically so you only see fields populated on that screen. Click **Show all** to browse the full catalog.
+- **Search, group & reorder:** Filter fields by name or key, toggle whole categories (`+ All` / `Clear`), use **Select all** / **Deselect all**, and drag rows in the right pane to set exact CSV column order. Selections save automatically to `chrome.storage.local`.
+- **Zero-PII lock:** Customer PII fields (names, emails, phone numbers, DOB, street addresses, notes) are permanently disabled in the UI and enforced by an explicit non-PII allowlist (`ALLOWED_EXPORT_KEYS`) in the `MAIN`-world extractor — PII can never be exported even if storage or messages are modified.
 
 ## Popup behavior
 
 - **Lead ID**: Paste or type a UUID or `drivecentric://` URL and press `Enter` or click **Open lead**. Paste fills only and never auto-opens.
 - **Destination**: Shows the target DriveCentric PWA/tab, multi-tab list, or fallback tab.
+- **Update notification**: Checks GitHub Releases every 6 hours (zero extra host permissions). When a newer version is available, a blue dot appears on the toolbar icon and a download pill appears in the popup header.
 - **Settings** (gear icon, `Esc` to close):
   - **Modal mode**: `Auto-close previous lead` (default — closes lead carousels only, never unrelated dialogs), `Stack new lead on top`, or `Require manual close first`.
   - **Fallback URL**: `https://` DriveCentric URL opened when no tab is running (default: `https://core.drivecentric.io/`).
