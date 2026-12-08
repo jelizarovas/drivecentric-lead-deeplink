@@ -2,6 +2,11 @@ import { parseDriveCentricUrl } from './shared/deeplink-parser.js';
 import { executeDriveCentricRequest } from './shared/drivecentric-main-opener.js';
 
 const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const DRIVECENTRIC_MATCH_PATTERNS = [
+  'https://core.drivecentric.io/*',
+  'https://*.drivecentric.io/*',
+  'https://*.drivecentric.com/*'
+];
 
 export const DEFAULT_SETTINGS = {
   // Fallback URL when no DriveCentric tab or PWA window is currently open.
@@ -9,10 +14,17 @@ export const DEFAULT_SETTINGS = {
   // Optional store GUID guard; leave blank to use whichever store is signed in.
   crmStoreId: '',
   // How to handle an already-open DriveCentric lead modal: 'auto-close' | 'stack' | 'block'
-  modalBehavior: 'auto-close'
+  modalBehavior: 'auto-close',
+  // Unpacked dev installs only: check GitHub Releases for newer versions.
+  checkForUpdates: true,
+  // Managed-only policy: disable Smart List CSV export when true.
+  disableExport: false,
+  // Managed-only policy: optional allowlist of web origins/wildcards for drivecentric:// links.
+  allowedLinkOrigins: []
 };
 
 const RECENT_LOG_LIMIT = 12;
+let inMemoryLogs = [];
 
 function normalizeUuid(value) {
   return typeof value === 'string' && UUID_RE.test(value.trim()) ? value.trim().toLowerCase() : '';
@@ -24,7 +36,8 @@ function sanitizeSource(source) {
     return source;
   }
   try {
-    return new URL(source).origin;
+    const origin = new URL(source).origin;
+    return origin && origin !== 'null' ? origin : 'web';
   } catch {
     return 'web';
   }
@@ -46,13 +59,123 @@ export function isDriveCentricUrl(url) {
   }
 }
 
+function originMatchesPattern(origin, pattern) {
+  if (typeof origin !== 'string' || typeof pattern !== 'string') return false;
+  const trimmed = pattern.trim().toLowerCase();
+  if (!trimmed) return false;
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+  const m = trimmed.match(/^(https?):\/\/([^/:]+)(?::(\*|\d+))?$/);
+  if (!m) return false;
+  const [, patProto, patHost, patPort] = m;
+  if (parsedOrigin.protocol !== `${patProto}:`) return false;
+
+  const actualPort = parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
+  if (patPort && patPort !== '*') {
+    if (actualPort !== patPort) return false;
+  } else if (!patPort && parsedOrigin.port) {
+    return false;
+  }
+
+  const actualHost = parsedOrigin.hostname.toLowerCase();
+  if (patHost === actualHost) return true;
+  if (patHost.startsWith('*.')) {
+    const suffix = patHost.slice(1); // '.ts.net'
+    return actualHost.endsWith(suffix) && actualHost.length > suffix.length;
+  }
+  if (/^\d{1,3}\.\*$/.test(patHost)) {
+    const prefix = patHost.slice(0, -1); // '100.'
+    return actualHost.startsWith(prefix) && /^\d{1,3}(\.\d{1,3}){3}$/.test(actualHost);
+  }
+  return false;
+}
+
+function isAllowedWebOrigin(senderUrl, allowedOrigins) {
+  if (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0) return true;
+  if (typeof senderUrl !== 'string') return false;
+  try {
+    const origin = new URL(senderUrl).origin;
+    if (!origin || origin === 'null') return false;
+    return allowedOrigins.some((pattern) => originMatchesPattern(origin, pattern));
+  } catch {
+    return false;
+  }
+}
+
+async function getManagedPolicy() {
+  try {
+    if (!chrome.storage?.managed?.get) return {};
+    return (await chrome.storage.managed.get(null)) || {};
+  } catch {
+    return {};
+  }
+}
+
+async function getEffectiveSettings() {
+  const [{ dcSettings = {} }, managed] = await Promise.all([
+    chrome.storage.local.get('dcSettings'),
+    getManagedPolicy()
+  ]);
+
+  const settings = { ...DEFAULT_SETTINGS, ...(dcSettings || {}) };
+  const lockedKeys = [];
+
+  if (typeof managed.fallbackUrl === 'string' && isDriveCentricUrl(managed.fallbackUrl.trim())) {
+    settings.fallbackUrl = managed.fallbackUrl.trim();
+    lockedKeys.push('fallbackUrl');
+  }
+  if (typeof managed.crmStoreId === 'string') {
+    const trimmed = managed.crmStoreId.trim();
+    if (!trimmed || normalizeUuid(trimmed)) {
+      settings.crmStoreId = trimmed ? normalizeUuid(trimmed) : '';
+      lockedKeys.push('crmStoreId');
+    }
+  }
+  if (['auto-close', 'stack', 'block'].includes(managed.modalBehavior)) {
+    settings.modalBehavior = managed.modalBehavior;
+    lockedKeys.push('modalBehavior');
+  }
+  if (typeof managed.checkForUpdates === 'boolean') {
+    settings.checkForUpdates = managed.checkForUpdates;
+    lockedKeys.push('checkForUpdates');
+  }
+  if (typeof managed.disableExport === 'boolean') {
+    settings.disableExport = managed.disableExport;
+    lockedKeys.push('disableExport');
+  }
+  if (Array.isArray(managed.allowedLinkOrigins)) {
+    settings.allowedLinkOrigins = managed.allowedLinkOrigins
+      .filter((v) => typeof v === 'string' && v.trim())
+      .map((v) => v.trim());
+    lockedKeys.push('allowedLinkOrigins');
+  }
+
+  return { settings, lockedKeys };
+}
+
 async function getSettings() {
-  const { dcSettings } = await chrome.storage.local.get('dcSettings');
-  return { ...DEFAULT_SETTINGS, ...(dcSettings || {}) };
+  const { settings } = await getEffectiveSettings();
+  return settings;
+}
+
+async function getRecentLogs() {
+  try {
+    if (chrome.storage?.session?.get) {
+      const { dcRecentLogs = [] } = await chrome.storage.session.get('dcRecentLogs');
+      return Array.isArray(dcRecentLogs) ? dcRecentLogs : [];
+    }
+  } catch {
+    // fallback to in-memory
+  }
+  return inMemoryLogs;
 }
 
 async function appendLog(entry) {
-  const { dcRecentLogs = [] } = await chrome.storage.local.get('dcRecentLogs');
+  const existing = await getRecentLogs();
   const next = [
     {
       leadId: entry.leadId,
@@ -63,9 +186,16 @@ async function appendLog(entry) {
       bridgeStatus: entry.bridgeStatus,
       timestamp: new Date().toISOString()
     },
-    ...dcRecentLogs
+    ...existing
   ].slice(0, RECENT_LOG_LIMIT);
-  await chrome.storage.local.set({ dcRecentLogs: next });
+  inMemoryLogs = next;
+  try {
+    if (chrome.storage?.session?.set) {
+      await chrome.storage.session.set({ dcRecentLogs: next });
+    }
+  } catch {
+    // ignore session storage errors
+  }
 }
 
 function extractOptionalStoreId(rawUrl) {
@@ -86,7 +216,7 @@ function extractOptionalStoreId(rawUrl) {
  */
 async function findBestDriveCentricTab() {
   const [allTabs, allWindows] = await Promise.all([
-    chrome.tabs.query({}),
+    chrome.tabs.query({ url: DRIVECENTRIC_MATCH_PATTERNS }),
     chrome.windows.getAll({ populate: false, windowTypes: ['normal', 'app', 'popup'] })
   ]);
 
@@ -508,7 +638,26 @@ async function syncUpdateBadge(hasUpdate) {
   }
 }
 
+async function isDevelopmentInstall() {
+  try {
+    if (chrome.management?.getSelf) {
+      const selfInfo = await chrome.management.getSelf();
+      return !selfInfo?.installType || selfInfo.installType === 'development';
+    }
+  } catch {
+    // management API not declared; fall through to settings gate
+  }
+  return true;
+}
+
 async function checkForExtensionUpdate(force = false) {
+  const { settings } = await getEffectiveSettings();
+  if (!settings.checkForUpdates || !(await isDevelopmentInstall())) {
+    await chrome.storage.local.remove('dcUpdateCheck').catch(() => {});
+    await syncUpdateBadge(false);
+    return null;
+  }
+
   const currentVersion = chrome.runtime.getManifest()?.version || '0.0.0';
   const { dcUpdateCheck: rawCached = null } = await chrome.storage.local.get('dcUpdateCheck');
   const validCached =
@@ -546,15 +695,6 @@ async function checkForExtensionUpdate(force = false) {
     const releaseUrl = isValidGitHubReleaseUrl(data?.html_url)
       ? data.html_url
       : GITHUB_RELEASES_FALLBACK;
-    const zipAsset = Array.isArray(data?.assets)
-      ? data.assets.find(
-          (a) =>
-            typeof a?.name === 'string' &&
-            a.name.endsWith('.zip') &&
-            isValidGitHubReleaseUrl(a?.browser_download_url)
-        )
-      : null;
-    const downloadUrl = zipAsset ? zipAsset.browser_download_url : releaseUrl;
     const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
 
     const info = {
@@ -562,7 +702,7 @@ async function checkForExtensionUpdate(force = false) {
       latestVersion,
       latestTag: latestTag || `v${latestVersion}`,
       hasUpdate,
-      downloadUrl,
+      downloadUrl: releaseUrl,
       releaseUrl,
       checkedAt: Date.now()
     };
@@ -576,10 +716,24 @@ async function checkForExtensionUpdate(force = false) {
   }
 }
 
+chrome.storage?.onChanged?.addListener((_changes, areaName) => {
+  if (areaName === 'managed') {
+    getEffectiveSettings()
+      .then(({ settings }) => {
+        if (!settings.checkForUpdates) {
+          chrome.storage.local.remove('dcUpdateCheck').catch(() => {});
+          syncUpdateBadge(false).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+});
+
 chrome.runtime.onInstalled.addListener(async () => {
+  chrome.storage.local.remove('dcRecentLogs').catch(() => {});
   checkForExtensionUpdate(true).catch(() => {});
   try {
-    const tabs = await chrome.tabs.query({});
+    const tabs = await chrome.tabs.query({ url: DRIVECENTRIC_MATCH_PATTERNS });
     for (const tab of tabs) {
       if (!tab.id || !tab.url) continue;
       if (isDriveCentricUrl(tab.url)) {
@@ -597,19 +751,127 @@ chrome.runtime.onStartup.addListener(() => {
   checkForExtensionUpdate(false).catch(() => {});
 });
 
+function isPopupSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.frameId !== undefined && sender.frameId !== 0) return false;
+  try {
+    const extOrigin = new URL(chrome.runtime.getURL('')).origin;
+    const parsed = new URL(sender.url || '');
+    return parsed.origin === extOrigin && parsed.pathname === '/popup.html';
+  } catch {
+    return false;
+  }
+}
+
+function isLauncherSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.frameId !== undefined && sender.frameId !== 0) return false;
+  try {
+    const extOrigin = new URL(chrome.runtime.getURL('')).origin;
+    const parsed = new URL(sender.url || '');
+    return parsed.origin === extOrigin && parsed.pathname === '/launcher.html';
+  } catch {
+    return false;
+  }
+}
+
+function isDriveCentricTopFrameSender(sender) {
+  return Boolean(
+    sender &&
+      sender.id === chrome.runtime.id &&
+      Number.isInteger(sender.tab?.id) &&
+      sender.frameId === 0 &&
+      isDriveCentricUrl(sender.url)
+  );
+}
+
+function deriveSenderSource(sender) {
+  if (isPopupSender(sender)) return 'popup';
+  if (isLauncherSender(sender)) return 'launcher';
+  return sanitizeSource(sender?.url || 'web');
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false;
+  if (!sender || sender.id !== chrome.runtime.id) return false;
 
+  // Tier 3: Deeplink navigation (popup, launcher, or allowed HTTP(S) content script).
   if (message.type === 'DC_HANDLE_DEEPLINK') {
-    handleOpenLead({
-      leadId: message.leadId,
-      storeId: message.storeId,
-      rawUrl: message.url,
-      source: message.source || sender?.tab?.url || 'extension'
-    })
+    const fromExtensionPage = isPopupSender(sender) || isLauncherSender(sender);
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (!fromExtensionPage && !isAllowedWebOrigin(sender.url, settings.allowedLinkOrigins)) {
+        return { ok: false, error: 'Could not open lead in DriveCentric.' };
+      }
+      const res = await handleOpenLead({
+        leadId: message.leadId,
+        storeId: message.storeId,
+        rawUrl: message.url,
+        source: deriveSenderSource(sender)
+      });
+      if (!fromExtensionPage) {
+        return res.ok ? { ok: true } : { ok: false, error: 'Could not open lead in DriveCentric.' };
+      }
+      return res;
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: fromExtensionPage ? err?.message || String(err) : 'Could not open lead in DriveCentric.'
+        })
+      );
+    return true;
+  }
+
+  // Tier 2: DriveCentric top-frame Smart List export & active-field scan only.
+  if (message.type === 'DC_EXPORT_ALL_PAGE_LEADS') {
+    if (!isDriveCentricTopFrameSender(sender)) {
+      sendResponse({ ok: false, error: 'Export is only allowed from a DriveCentric top-level tab.' });
+      return false;
+    }
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableExport) {
+        return { ok: false, error: 'Smart List export is disabled by your organization.' };
+      }
+      return handleListVisibleLeads(
+        sender.tab.id,
+        true,
+        Array.isArray(message.fields) ? message.fields : null
+      );
+    })()
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
+  }
+
+  if (message.type === 'DC_DETECT_ACTIVE_FIELDS') {
+    if (!isDriveCentricTopFrameSender(sender)) {
+      sendResponse({ ok: false, error: 'Field detection is only allowed from a DriveCentric top-level tab.' });
+      return false;
+    }
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableExport) {
+        return { ok: false, error: 'Smart List export is disabled by your organization.' };
+      }
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, frameIds: [0] },
+        world: 'MAIN',
+        func: executeDriveCentricRequest,
+        args: [{ action: 'detect-active-fields' }]
+      });
+      return { ok: true, result: results?.[0]?.result || { status: 'ready', activeFields: [] } };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  // Tier 1: Extension popup ONLY for all privileged read/settings/focus actions.
+  if (!isPopupSender(sender)) {
+    return false;
   }
 
   if (message.type === 'DC_GET_CURRENT_TARGET') {
@@ -627,46 +889,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DC_LIST_VISIBLE_LEADS') {
-    handleListVisibleLeads(null, Boolean(message.collectAll))
-      .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
-    return true;
-  }
-
-  if (message.type === 'DC_EXPORT_ALL_PAGE_LEADS') {
-    if (sender?.tab && !isDriveCentricUrl(sender.tab.url)) {
-      sendResponse({ ok: false, error: 'Export is only allowed from a DriveCentric tab.' });
-      return false;
-    }
-    handleListVisibleLeads(
-      sender?.tab?.id ?? null,
-      true,
-      Array.isArray(message.fields) ? message.fields : null
-    )
-      .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
-    return true;
-  }
-
-  if (message.type === 'DC_DETECT_ACTIVE_FIELDS') {
-    if (sender?.tab && !isDriveCentricUrl(sender.tab.url)) {
-      sendResponse({ ok: false, error: 'Field detection is only allowed from a DriveCentric tab.' });
-      return false;
-    }
     (async () => {
-      let tabId = sender?.tab?.id ?? null;
-      if (!Number.isInteger(tabId)) {
-        const { targetTab } = await findBestDriveCentricTab();
-        if (!targetTab) return { ok: false, error: 'No open DriveCentric tab found.' };
-        tabId = targetTab.id;
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableExport) {
+        return { ok: false, error: 'Lead export is disabled by your organization.' };
       }
-      const results = await chrome.scripting.executeScript({
-        target: { tabId, frameIds: [0] },
-        world: 'MAIN',
-        func: executeDriveCentricRequest,
-        args: [{ action: 'detect-active-fields' }]
-      });
-      return { ok: true, result: results?.[0]?.result || { status: 'ready', activeFields: [] } };
+      return handleListVisibleLeads(null, Boolean(message.collectAll));
     })()
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -682,14 +910,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'DC_GET_STATUS') {
     (async () => {
-      const settings = await getSettings();
-      const { targetTab, allMatchingTabs, windowById } = await findBestDriveCentricTab();
-      const { dcRecentLogs = [], dcUpdateCheck = null } = await chrome.storage.local.get([
-        'dcRecentLogs',
-        'dcUpdateCheck'
-      ]);
+      const { settings, lockedKeys } = await getEffectiveSettings();
+      const [{ targetTab, allMatchingTabs, windowById }, recentLogs, { dcUpdateCheck = null }] =
+        await Promise.all([
+          findBestDriveCentricTab(),
+          getRecentLogs(),
+          chrome.storage.local.get('dcUpdateCheck')
+        ]);
       const currentVersion = chrome.runtime.getManifest()?.version || '0.0.0';
       const validUpdateInfo =
+        settings.checkForUpdates &&
         dcUpdateCheck &&
         dcUpdateCheck.currentVersion === currentVersion &&
         compareSemver(dcUpdateCheck.latestVersion, currentVersion) > 0
@@ -701,6 +931,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         ok: true,
         settings,
+        lockedKeys,
         extensionId: chrome.runtime.id,
         targetTabId: targetTab?.id ?? null,
         tabs: allMatchingTabs.map((t) => {
@@ -716,7 +947,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             isTarget: t.id === targetTab?.id
           };
         }),
-        recentLogs: dcRecentLogs,
+        recentLogs,
         updateInfo: validUpdateInfo
       });
     })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -724,47 +955,76 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DC_SAVE_SETTINGS') {
-    const incoming = message.settings || {};
-    const fallbackUrl = typeof incoming.fallbackUrl === 'string' ? incoming.fallbackUrl.trim() : '';
-    const crmStoreId = typeof incoming.crmStoreId === 'string' ? incoming.crmStoreId.trim() : '';
-    const modalBehavior = ['auto-close', 'stack', 'block'].includes(incoming.modalBehavior)
-      ? incoming.modalBehavior
-      : DEFAULT_SETTINGS.modalBehavior;
+    (async () => {
+      const { settings: current, lockedKeys } = await getEffectiveSettings();
+      const locked = new Set(lockedKeys);
+      const incoming = message.settings || {};
 
-    if (fallbackUrl && !isDriveCentricUrl(fallbackUrl)) {
-      sendResponse({
-        ok: false,
-        error: 'Fallback URL must be an https:// DriveCentric URL (e.g. https://core.drivecentric.io/).'
-      });
-      return false;
-    }
+      const fallbackUrl = locked.has('fallbackUrl')
+        ? current.fallbackUrl
+        : typeof incoming.fallbackUrl === 'string'
+          ? incoming.fallbackUrl.trim()
+          : '';
+      const crmStoreId = locked.has('crmStoreId')
+        ? current.crmStoreId
+        : typeof incoming.crmStoreId === 'string'
+          ? incoming.crmStoreId.trim()
+          : '';
+      const modalBehavior = locked.has('modalBehavior')
+        ? current.modalBehavior
+        : ['auto-close', 'stack', 'block'].includes(incoming.modalBehavior)
+          ? incoming.modalBehavior
+          : DEFAULT_SETTINGS.modalBehavior;
+      const checkForUpdates = locked.has('checkForUpdates')
+        ? current.checkForUpdates
+        : typeof incoming.checkForUpdates === 'boolean'
+          ? incoming.checkForUpdates
+          : current.checkForUpdates;
 
-    if (crmStoreId && !normalizeUuid(crmStoreId)) {
-      sendResponse({
-        ok: false,
-        error: 'Store GUID guard must be a valid UUID or left blank.'
-      });
-      return false;
-    }
+      if (fallbackUrl && !isDriveCentricUrl(fallbackUrl)) {
+        return {
+          ok: false,
+          error: 'Fallback URL must be an https:// DriveCentric URL (e.g. https://core.drivecentric.io/).'
+        };
+      }
 
-    chrome.storage.local
-      .set({
+      if (crmStoreId && !normalizeUuid(crmStoreId)) {
+        return {
+          ok: false,
+          error: 'Store GUID guard must be a valid UUID or left blank.'
+        };
+      }
+
+      await chrome.storage.local.set({
         dcSettings: {
           ...DEFAULT_SETTINGS,
           fallbackUrl,
           crmStoreId: crmStoreId ? normalizeUuid(crmStoreId) : '',
-          modalBehavior
+          modalBehavior,
+          checkForUpdates
         }
-      })
-      .then(() => sendResponse({ ok: true }))
+      });
+
+      if (!checkForUpdates) {
+        await chrome.storage.local.remove('dcUpdateCheck').catch(() => {});
+        await syncUpdateBadge(false);
+      }
+
+      return { ok: true };
+    })()
+      .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 
-  if (message.type === 'DC_FOCUS_TAB' && typeof message.tabId === 'number') {
+  if (message.type === 'DC_FOCUS_TAB' && Number.isInteger(message.tabId)) {
     chrome.tabs
       .get(message.tabId)
       .then(async (tab) => {
+        if (!isDriveCentricUrl(tab?.url)) {
+          sendResponse({ ok: false, error: 'Target tab is not a DriveCentric tab.' });
+          return;
+        }
         await focusTabAndWindow(tab);
         sendResponse({ ok: true });
       })

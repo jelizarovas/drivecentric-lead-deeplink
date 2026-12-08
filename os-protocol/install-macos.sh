@@ -30,16 +30,22 @@ STAGED_APP="$TMP_DIR/DriveCentricLauncher.app"
 APP_DIR="$HOME/Applications/DriveCentricLauncher.app"
 
 if [[ -n "$PROFILE_DIR" ]]; then
-  CHROME_ARGS="--args --profile-directory=${PROFILE_DIR}"
+  if [[ ! "$PROFILE_DIR" =~ ^[A-Za-z0-9\ ._()-]{1,64}$ ]]; then
+    echo "Error: CHROME_PROFILE_DIR contains unsupported characters."
+    exit 1
+  fi
+  PROFILE_LINE="  set chromeArgs to \" --args \" & quoted form of \"--profile-directory=${PROFILE_DIR}\""
 else
-  CHROME_ARGS=""
+  PROFILE_LINE="  set chromeArgs to \"\""
 fi
 
 cat > "$TMP_SCRIPT" <<EOF
 on open location this_URL
+  if this_URL does not start with "drivecentric:" then return
   set encodedUrl to do shell script "/usr/bin/osascript -l JavaScript -e 'function run(argv) { return encodeURIComponent(argv[0]); }' -- " & quoted form of this_URL
   set targetUrl to "chrome-extension://${EXT_ID}/launcher.html?url=" & encodedUrl
-  do shell script "open -a 'Google Chrome' " & quoted form of targetUrl & " ${CHROME_ARGS}"
+${PROFILE_LINE}
+  do shell script "open -a 'Google Chrome' " & quoted form of targetUrl & chromeArgs
 end open location
 EOF
 

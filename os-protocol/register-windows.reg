@@ -9,6 +9,10 @@ Windows Registry Editor Version 5.00
 ;   2. If Chrome is installed per-user, update chrome.exe path to:
 ;      C:\\Users\\<USER>\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe
 ;   3. Double-click this .reg file to register drivecentric:// on Windows
+;
+; Security note:
+;   Keep --single-argument directly before the URL so %1 cannot inject Chrome CLI flags.
+;   If you add --profile-directory="Profile 1", place it BEFORE --single-argument.
 
 [HKEY_CURRENT_USER\Software\Classes\drivecentric]
 @="URL:DriveCentric Lead Protocol"

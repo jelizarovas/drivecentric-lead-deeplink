@@ -54,7 +54,7 @@ test('security invariants: trusted clicks, no web_accessible launcher, no innerH
 
 test('popup markup enforces accessibility and single-task hierarchy', () => {
   assert.match(popupHtml, /<label[^>]*for="lead-id-input"[^>]*>Lead ID<\/label>/);
-  assert.match(popupHtml, /id="paste-btn"[^>]*aria-label="Paste lead ID from clipboard"/);
+  assert.doesNotMatch(popupHtml, /id="paste-btn"/);
   assert.match(popupHtml, /id="settings-toggle"[^>]*aria-label="Settings"[^>]*aria-expanded="false"/);
   assert.match(popupHtml, /id="status-dot"[^>]*aria-label="/);
   assert.match(popupHtml, /id="open-btn"[^>]*disabled/);
@@ -76,10 +76,10 @@ test('popup stylesheet enforces 400px fluid width, 48px/52px targets, 0fr/1fr di
   assert.match(popupCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
 });
 
-test('popup script enforces Escape close, inert toggling, late clipboard guard, and failure ID preservation', () => {
+test('popup script enforces Escape close, inert toggling, and failure ID preservation', () => {
   assert.match(popupJs, /event\.key === 'Escape'/);
   assert.match(popupJs, /panel\.inert = !open;/);
-  assert.match(popupJs, /if \(inputVersion !== versionAtClick\) return;/);
+  assert.doesNotMatch(popupJs, /navigator\.clipboard\.readText/);
   assert.match(popupJs, /Your lead ID was kept so you can retry/);
 });
 
@@ -88,8 +88,9 @@ test('v0.1.5 export privacy: allowlist/PII sync, zero innerHTML, CSV formula neu
 
   assert.doesNotMatch(bridgeJs, /\.innerHTML\s*=/);
   assert.match(bridgeJs, /activeModalCleanup/);
-  assert.match(bridgeJs, /\/\^\[\\t\\r \]\*\[=\+\\-@\]\//);
-  assert.match(popupJs, /\/\^\[\\t\\r \]\*\[=\+\\-@\]\//);
+  assert.match(bridgeJs, /\[=\+\\-@\|\]/);
+  assert.match(popupJs, /\[=\+\\-@\|\]/);
+  assert.doesNotMatch(bridgeJs, /navigator\.clipboard\.writeText/);
 
   // Every pii: true key in FIELD_CATALOG must exist in PII_KEYS and NOT in ALLOWED_EXPORT_KEYS.
   const piiCatalogKeys = [...bridgeJs.matchAll(/\{\s*key:\s*'([^']+)'[^}]*pii:\s*true/g)].map((m) => m[1]);
@@ -118,4 +119,35 @@ test('v0.1.5 GitHub update notification: strict URL validation, credentials omit
   assert.match(popupHtml, /id="update-link"[\s\S]*rel="noopener noreferrer"[\s\S]*hidden/);
   assert.match(popupCss, /\.update-pill:focus-visible\s*\{[\s\S]*outline:\s*2px solid #93c5fd;/);
   assert.doesNotMatch(popupCss, /var\(--focus-ring\)/);
+});
+
+test('enterprise security hardening: least-privilege manifest, 3-tier IPC, session logs, trusted export clicks, closed shadow toast, and macOS quoting', () => {
+  const bgJs = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+  const bridgeJs = fs.readFileSync(path.join(ROOT, 'extension/content/drivecentric-bridge.js'), 'utf8');
+  const launcherJs = fs.readFileSync(path.join(ROOT, 'extension/launcher.js'), 'utf8');
+  const managedSchema = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/managed_schema.json'), 'utf8'));
+
+  // Manifest least privilege & CSP
+  assert.ok(!manifestJson.permissions.includes('tabs'), 'tabs permission should be removed');
+  assert.deepEqual(manifestJson.content_scripts[0].matches, ['https://*/*', 'http://*/*']);
+  assert.equal(manifestJson.storage?.managed_schema, 'managed_schema.json');
+  assert.match(manifestJson.content_security_policy?.extension_pages || '', /script-src 'self'/);
+  assert.ok(managedSchema.properties?.allowedLinkOrigins && managedSchema.properties?.disableExport);
+
+  // 3-tier IPC & session storage
+  assert.match(bgJs, /sender\.id !== chrome\.runtime\.id/);
+  assert.match(bgJs, /function isPopupSender/);
+  assert.match(bgJs, /function isDriveCentricTopFrameSender/);
+  assert.match(bgJs, /chrome\.storage\?\.session/);
+  assert.match(bgJs, /chrome\.tabs\.query\(\{\s*url:\s*DRIVECENTRIC_MATCH_PATTERNS\s*\}\)/);
+  assert.doesNotMatch(bgJs, /chrome\.tabs\.query\(\{\s*\}\)/);
+
+  // Export trusted clicks, closed Shadow DOM toast, listStores allowlist, launcher UUID preflight, macOS quoting
+  assert.match(bridgeJs, /if \(!e\.isTrusted\) return;/);
+  assert.match(interceptorJs, /attachShadow\(\{\s*mode:\s*'closed'\s*\}\)/);
+  assert.match(openerJs, /SAFE_STORE_GETTERS/);
+  assert.doesNotMatch(openerJs, /storeServiceMethods/);
+  assert.match(launcherJs, /UUID_RE\.test\(extracted\.leadId\)/);
+  assert.match(macScript, /does not start with "drivecentric:"/);
+  assert.match(macScript, /quoted form of \\"--profile-directory=/);
 });

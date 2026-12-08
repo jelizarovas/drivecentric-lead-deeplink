@@ -6,7 +6,13 @@
   const EXPORT_BTN_ID = 'dc-export-lead-ids-btn';
   const EXPORT_MENU_ID = 'dc-export-fields-menu';
   const STORAGE_KEY = 'dcExportFieldConfigV2';
-  const BRIDGE_VERSION = '0.1.6';
+  const BRIDGE_VERSION = '0.1.7';
+  const BRIDGE_INSTANCE_ID = `${BRIDGE_VERSION}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  function formatLocalTimestamp(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}_${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}`;
+  }
 
   const FIELD_CATALOG = [
     // Core
@@ -179,7 +185,21 @@
 
   let exportConfig = getDefaultConfig();
 
+  function hasValidRuntime() {
+    try {
+      return Boolean(
+        typeof chrome !== 'undefined' &&
+          chrome.runtime &&
+          chrome.runtime.id &&
+          typeof chrome.runtime.sendMessage === 'function'
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async function loadConfig() {
+    if (!hasValidRuntime() || !chrome.storage?.local) return;
     try {
       const data = await chrome.storage.local.get(STORAGE_KEY);
       exportConfig = normalizeConfig(data?.[STORAGE_KEY]);
@@ -189,6 +209,7 @@
   }
 
   async function saveConfig() {
+    if (!hasValidRuntime() || !chrome.storage?.local) return;
     try {
       await chrome.storage.local.set({ [STORAGE_KEY]: exportConfig });
     } catch {
@@ -236,7 +257,7 @@
 
   function csvEscape(value) {
     let str = String(value ?? '');
-    if (/^[\t\r ]*[=+\-@]/.test(str) && !/^-?\d+(\.\d+)?$/.test(str.trim())) {
+    if ((/^[\t\r ]*[=+\-@|]/.test(str) || /^[\t\r]/.test(str)) && !/^-?\d+(\.\d+)?$/.test(str.trim())) {
       str = `'${str}`;
     }
     return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
@@ -266,6 +287,10 @@
 
   async function handleExportClick(btn) {
     if (btn.disabled) return;
+    if (!hasValidRuntime()) {
+      showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
+      return;
+    }
     const activeColumns = getActiveColumns();
     if (activeColumns.length === 0) {
       showBanner('Select at least one export field first.', 'warn');
@@ -312,19 +337,11 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `drivecentric-leads-${new Date().toISOString().slice(0, 10)}.csv`;
+      const prefix =
+        res.result.method === 'angular-appointments' ? 'drivecentric-appointments' : 'drivecentric-leads';
+      a.download = `${prefix}-${formatLocalTimestamp()}.csv`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-
-      let copied = false;
-      if (enriched.length <= 2000) {
-        try {
-          await navigator.clipboard.writeText(enriched.map((l) => l.deeplink).join('\n'));
-          copied = true;
-        } catch {
-          copied = false;
-        }
-      }
 
       const uniqueCustomers = new Set(enriched.map((l) => l.customerId)).size;
       const totalNote =
@@ -334,7 +351,7 @@
       const uniqueNote =
         uniqueCustomers !== enriched.length ? ` (${uniqueCustomers} unique customers)` : '';
       showBanner(
-        `Exported ${totalNote}${uniqueNote} · ${activeColumns.length} cols — CSV downloaded${copied ? ' & links copied' : ''}.`,
+        `Exported ${totalNote}${uniqueNote} · ${activeColumns.length} cols — CSV downloaded.`,
         'success'
       );
     } catch (err) {
@@ -1188,7 +1205,8 @@
     goBtn.type = 'button';
     goBtn.className = 'dc-em-primary-btn';
     goBtn.textContent = 'Export CSV';
-    goBtn.addEventListener('click', () => {
+    goBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       cleanup();
       handleExportClick(exportBtn);
     });
@@ -1220,6 +1238,13 @@
     document.body.appendChild(backdrop);
     renderAll();
     searchInput.focus();
+
+    if (!hasValidRuntime()) {
+      activeFieldKeys = new Set();
+      renderCatalogPane();
+      showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
+      return;
+    }
 
     chrome.runtime
       .sendMessage({ type: 'DC_DETECT_ACTIVE_FIELDS' })
@@ -1273,16 +1298,18 @@
   }
 
   function ensureExportButton() {
+    if (!hasValidRuntime()) return;
+    const currentRoute = `${location.pathname}${location.hash}`;
     const existingGroup = document.getElementById(EXPORT_GROUP_ID);
     if (existingGroup) {
-      if (existingGroup.dataset.dcBridgeVersion !== BRIDGE_VERSION) {
+      if (existingGroup.dataset.dcBridgeInstance !== BRIDGE_INSTANCE_ID) {
         existingGroup.remove();
       } else {
-        if (existingGroup.dataset.dcSyncedPath !== location.pathname) {
+        if (existingGroup.dataset.dcSyncedPath !== currentRoute) {
           const existingBtn = document.getElementById(EXPORT_BTN_ID);
           const existingDrop = existingGroup.querySelector('button[aria-label="Configure export fields"]');
           if (existingBtn && existingDrop && applyClearAllTypography(existingBtn, existingDrop)) {
-            existingGroup.dataset.dcSyncedPath = location.pathname;
+            existingGroup.dataset.dcSyncedPath = currentRoute;
           }
         }
         return;
@@ -1294,6 +1321,7 @@
     const group = document.createElement('div');
     group.id = EXPORT_GROUP_ID;
     group.dataset.dcBridgeVersion = BRIDGE_VERSION;
+    group.dataset.dcBridgeInstance = BRIDGE_INSTANCE_ID;
     Object.assign(group.style, {
       display: 'inline-flex',
       alignItems: 'center',
@@ -1344,7 +1372,7 @@
     });
 
     if (applyClearAllTypography(btn, dropBtn)) {
-      group.dataset.dcSyncedPath = location.pathname;
+      group.dataset.dcSyncedPath = currentRoute;
     }
 
     group.addEventListener('mouseenter', () => {
@@ -1366,6 +1394,7 @@
     }
 
     btn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
       closeModal();
@@ -1373,6 +1402,7 @@
     });
 
     dropBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
       openExportModal(btn);
@@ -1383,28 +1413,45 @@
   }
 
   let scanTimer = null;
+  let observer = null;
   const scheduleEnsure = () => {
+    if (!hasValidRuntime()) {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      return;
+    }
     if (scanTimer) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;
+      if (!hasValidRuntime()) {
+        if (observer) {
+          observer.disconnect();
+          observer = null;
+        }
+        return;
+      }
       ensureExportButton();
     }, 300);
   };
 
   loadConfig().then(() => {
-    if (document.body) {
+    if (document.body && hasValidRuntime()) {
       ensureExportButton();
-      const observer = new MutationObserver(scheduleEnsure);
+      observer = new MutationObserver(scheduleEnsure);
       observer.observe(document.body, { childList: true, subtree: true });
     }
   });
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type === 'DC_SHOW_TOAST') {
-      showBanner(message.text || '', message.tone || 'info');
-      sendResponse({ ok: true });
+  if (hasValidRuntime() && chrome.runtime.onMessage?.addListener) {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type === 'DC_SHOW_TOAST') {
+        showBanner(message.text || '', message.tone || 'info');
+        sendResponse({ ok: true });
+        return false;
+      }
       return false;
-    }
-    return false;
-  });
+    });
+  }
 })();

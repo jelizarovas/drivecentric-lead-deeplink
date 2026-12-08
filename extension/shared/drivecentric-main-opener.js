@@ -478,7 +478,8 @@ export async function executeDriveCentricRequest(request) {
           )?.textContent || ''
         ).trim();
         const isApptsView =
-          /appointment/i.test(headerTitle) || /appointment/i.test(location.pathname);
+          /appointment/i.test(headerTitle) ||
+          /appointment/i.test(`${location.pathname}${location.hash}`);
         const activeSvc = isApptsView && apptsDataSvc ? apptsDataSvc : leadsDataSvc || apptsDataSvc;
         if (!activeSvc) return null;
 
@@ -743,16 +744,6 @@ export async function executeDriveCentricRequest(request) {
         }
       };
 
-      const storeMethods = new Set();
-      let proto = Object.getPrototypeOf(store);
-      while (proto && proto !== Object.prototype) {
-        for (const key of Object.getOwnPropertyNames(proto)) {
-          if (key === 'constructor') continue;
-          storeMethods.add(key);
-        }
-        proto = Object.getPrototypeOf(proto);
-      }
-
       for (const key of Object.keys(store)) {
         try {
           scanValue(store[key], 0);
@@ -761,9 +752,18 @@ export async function executeDriveCentricRequest(request) {
         }
       }
 
-      for (const method of storeMethods) {
-        if (!/^(get|list|all|current|user|available|active)?.*store/i.test(method)) continue;
-        if (typeof store[method] !== 'function' || store[method].length > 0) continue;
+      const SAFE_STORE_GETTERS = [
+        'getStoreGuid',
+        'getCurrentStoreId',
+        'getStoreId',
+        'getStore',
+        'getStores',
+        'getAvailableStores',
+        'getUserStores',
+        'getAllStores'
+      ];
+      for (const method of SAFE_STORE_GETTERS) {
+        if (typeof store[method] !== 'function') continue;
         try {
           scanValue(store[method](), 0);
         } catch {
@@ -791,8 +791,7 @@ export async function executeDriveCentricRequest(request) {
       return {
         status: 'ready',
         activeStoreId,
-        stores: Array.from(discovered.values()).sort((a, b) => a.name.localeCompare(b.name)),
-        storeServiceMethods: Array.from(storeMethods).sort()
+        stores: Array.from(discovered.values()).sort((a, b) => a.name.localeCompare(b.name))
       };
     }
 

@@ -1,5 +1,6 @@
 import { parseDriveCentricUrl } from './shared/deeplink-parser.js';
 
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const statusEl = document.getElementById('status');
 const errorEl = document.getElementById('error');
 
@@ -10,7 +11,7 @@ function extractLeadIdFromLocation() {
   if (directId && directId.trim()) {
     const leadId = directId.trim();
     const qs = directStore ? `?storeId=${encodeURIComponent(directStore)}` : '';
-    return { leadId, storeId: directStore, url: `drivecentric://lead/${leadId}${qs}` };
+    return { leadId, storeId: directStore, url: `drivecentric://lead/${encodeURIComponent(leadId)}${qs}` };
   }
 
   const rawUrl = params.get('url') || params.get('deeplink');
@@ -42,10 +43,10 @@ function extractLeadIdFromLocation() {
 
 async function run() {
   const extracted = extractLeadIdFromLocation();
-  if (!extracted) {
-    statusEl.textContent = 'Missing leadId parameter.';
+  if (!extracted || !UUID_RE.test(extracted.leadId) || (extracted.storeId && !UUID_RE.test(extracted.storeId))) {
+    statusEl.textContent = 'Invalid or missing leadId parameter.';
     errorEl.textContent =
-      'Expected ?leadId=11111111-1111-4111-8111-111111111111 or ?url=drivecentric://lead/<uuid>';
+      'Expected a valid UUID: ?leadId=11111111-1111-4111-8111-111111111111 or ?url=drivecentric://lead/<uuid>';
     errorEl.hidden = false;
     return;
   }

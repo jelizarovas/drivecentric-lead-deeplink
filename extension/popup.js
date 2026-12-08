@@ -13,7 +13,6 @@ const settingsView = document.getElementById('settings-view');
 
 const openForm = document.getElementById('open-form');
 const leadIdInput = document.getElementById('lead-id-input');
-const pasteBtn = document.getElementById('paste-btn');
 const openBtn = document.getElementById('open-btn');
 const feedbackBanner = document.getElementById('feedback-banner');
 
@@ -50,6 +49,8 @@ const settingsForm = document.getElementById('settings-form');
 const modalBehaviorEl = document.getElementById('modal-behavior');
 const fallbackUrlEl = document.getElementById('fallback-url');
 const storeIdEl = document.getElementById('store-id');
+const checkUpdatesEl = document.getElementById('check-updates');
+const managedPolicyNote = document.getElementById('managed-policy-note');
 const saveSettingsLabel = document.getElementById('save-settings-label');
 const settingsFeedback = document.getElementById('settings-feedback');
 
@@ -163,7 +164,10 @@ function setSettingsOpen(open, restoreFocus = false) {
   settingsFeedback.textContent = '';
 
   if (open) {
-    modalBehaviorEl.focus();
+    const firstEnabled = [modalBehaviorEl, fallbackUrlEl, storeIdEl, checkUpdatesEl].find(
+      (el) => el && !el.disabled
+    );
+    (firstEnabled || settingsBackBtn).focus();
   } else if (restoreFocus) {
     settingsToggle.focus();
   }
@@ -339,10 +343,24 @@ async function refreshStatus() {
     currentStatus = res;
     currentExtensionId = res.extensionId || chrome.runtime.id || '';
 
-    const { settings, recentLogs } = res;
+    const { settings, recentLogs, lockedKeys = [] } = res;
+    const locked = new Set(Array.isArray(lockedKeys) ? lockedKeys : []);
     fallbackUrlEl.value = settings?.fallbackUrl || '';
     storeIdEl.value = settings?.crmStoreId || '';
     modalBehaviorEl.value = settings?.modalBehavior || 'auto-close';
+    if (checkUpdatesEl) {
+      checkUpdatesEl.checked = settings?.checkForUpdates !== false;
+      checkUpdatesEl.disabled = locked.has('checkForUpdates');
+    }
+    fallbackUrlEl.disabled = locked.has('fallbackUrl');
+    storeIdEl.disabled = locked.has('crmStoreId');
+    modalBehaviorEl.disabled = locked.has('modalBehavior');
+    if (managedPolicyNote) {
+      managedPolicyNote.hidden = locked.size === 0;
+    }
+    if (exportLeadsBtn) {
+      exportLeadsBtn.hidden = Boolean(settings?.disableExport);
+    }
 
     renderDestination(res);
     renderActivity(recentLogs);
@@ -437,32 +455,11 @@ leadIdInput.addEventListener('input', () => {
   updateOpenButtonState();
 });
 
-pasteBtn.addEventListener('click', async () => {
-  const versionAtClick = inputVersion;
-  try {
-    const text = await navigator.clipboard.readText();
-    if (inputVersion !== versionAtClick) return;
-    const trimmed = (text || '').trim();
-    if (!trimmed) {
-      setFeedback('Clipboard is empty.', 'warn');
-      return;
-    }
-    inputVersion += 1;
-    leadIdInput.value = trimmed;
-    setFeedback('');
-    updateOpenButtonState();
-    leadIdInput.focus();
-  } catch {
-    setFeedback('Clipboard access blocked. Paste directly into the Lead ID field (Cmd+V / Ctrl+V).', 'warn');
-    leadIdInput.focus();
-  }
-});
-
 openForm.addEventListener('submit', handleOpenSubmit);
 
 function csvEscape(value) {
   let str = String(value ?? '');
-  if (/^[\t\r ]*[=+\-@]/.test(str) && !/^-?\d+(\.\d+)?$/.test(str.trim())) {
+  if ((/^[\t\r ]*[=+\-@|]/.test(str) || /^[\t\r]/.test(str)) && !/^-?\d+(\.\d+)?$/.test(str.trim())) {
     str = `'${str}`;
   }
   return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
@@ -558,7 +555,10 @@ exportLeadsBtn.addEventListener('click', async () => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `drivecentric-lead-ids-${new Date().toISOString().slice(0, 10)}.csv`;
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+        a.download = `drivecentric-lead-ids-${ts}.csv`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         btn.textContent = 'Downloaded';
@@ -705,7 +705,8 @@ settingsForm.addEventListener('submit', async (event) => {
       settings: {
         fallbackUrl: fallbackUrlEl.value.trim(),
         crmStoreId: storeIdEl.value.trim(),
-        modalBehavior: modalBehaviorEl.value || 'auto-close'
+        modalBehavior: modalBehaviorEl.value || 'auto-close',
+        checkForUpdates: checkUpdatesEl ? checkUpdatesEl.checked : true
       }
     });
     if (res?.ok) {
@@ -741,11 +742,11 @@ function isValidGitHubReleaseUrl(url) {
 
 function renderUpdateNotice(updateInfo) {
   if (!updateLink || !updateLabel) return;
-  const url = updateInfo?.downloadUrl || updateInfo?.releaseUrl || '';
+  const url = updateInfo?.releaseUrl || updateInfo?.downloadUrl || '';
   if (updateInfo?.hasUpdate && isValidGitHubReleaseUrl(url)) {
     updateLink.href = url;
     updateLabel.textContent = `${updateInfo.latestTag || 'Update'} ↓`;
-    updateLink.title = `Download ${updateInfo.latestTag || 'latest release'} from GitHub`;
+    updateLink.title = `View ${updateInfo.latestTag || 'latest release'} on GitHub`;
     updateLink.hidden = false;
   } else {
     updateLink.hidden = true;

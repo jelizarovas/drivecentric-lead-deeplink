@@ -76,18 +76,27 @@
     };
   }
 
-  function showMiniToast(text, isError = false) {
-    const existing = document.getElementById('dc-deeplink-source-toast');
-    if (existing) existing.remove();
+  let activeToastHost = null;
 
-    const toast = document.createElement('div');
-    toast.id = 'dc-deeplink-source-toast';
-    toast.textContent = text;
-    Object.assign(toast.style, {
+  function showMiniToast(text, isError = false) {
+    if (activeToastHost) {
+      activeToastHost.remove();
+      activeToastHost = null;
+    }
+
+    const host = document.createElement('div');
+    Object.assign(host.style, {
       position: 'fixed',
       bottom: '18px',
       right: '18px',
       zIndex: '2147483647',
+      pointerEvents: 'none'
+    });
+    const shadow = host.attachShadow({ mode: 'closed' });
+
+    const toast = document.createElement('div');
+    toast.textContent = text;
+    Object.assign(toast.style, {
       padding: '10px 14px',
       borderRadius: '10px',
       background: isError ? '#991b1b' : '#0f172a',
@@ -101,10 +110,15 @@
       transition: 'opacity 180ms ease'
     });
 
-    (document.body || document.documentElement).appendChild(toast);
+    shadow.appendChild(toast);
+    (document.body || document.documentElement).appendChild(host);
+    activeToastHost = host;
     setTimeout(() => {
       toast.style.opacity = '0';
-      setTimeout(() => toast.remove(), 220);
+      setTimeout(() => {
+        host.remove();
+        if (activeToastHost === host) activeToastHost = null;
+      }, 220);
     }, 2400);
   }
 

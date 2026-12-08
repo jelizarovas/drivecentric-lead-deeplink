@@ -1,13 +1,18 @@
 {
   "manifest_version": 3,
   "name": "DriveCentric Lead Deeplinks",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Open DriveCentric lead modals directly from drivecentric:// deeplinks in your active DriveCentric tab or installed PWA window.",
   "permissions": [
-    "tabs",
     "storage",
     "scripting"
   ],
+  "storage": {
+    "managed_schema": "managed_schema.json"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';"
+  },
   "host_permissions": [
     "https://core.drivecentric.io/*",
     "https://*.drivecentric.io/*",
@@ -33,7 +38,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": ["https://*/*", "http://*/*"],
       "js": ["content/link-interceptor.js"],
       "run_at": "document_start",
       "all_frames": true

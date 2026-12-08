@@ -22,7 +22,7 @@
           </div>
           <div class="brand-text">
             <h1 class="brand-title">Lead Deeplinks</h1>
-            <p id="version-label" class="brand-version">v0.1.6</p>
+            <p id="version-label" class="brand-version">v0.1.7</p>
           </div>
         </div>
         <div class="header-actions">
@@ -68,18 +68,6 @@
               placeholder="UUID or drivecentric://lead/..."
               aria-describedby="feedback-banner"
             />
-            <button
-              id="paste-btn"
-              class="paste-btn"
-              type="button"
-              aria-label="Paste lead ID from clipboard"
-              title="Paste"
-            >
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="8" y="2" width="8" height="4" rx="1"></rect>
-                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
-              </svg>
-            </button>
             <button id="open-btn" class="primary-btn" type="submit" disabled>
               <span class="btn-label">Open lead</span>
             </button>
@@ -239,6 +227,18 @@
               placeholder="Blank = any signed-in store"
             />
           </div>
+
+          <label class="check-row" for="check-updates">
+            <input id="check-updates" type="checkbox" checked />
+            <span class="check-copy">
+              <span class="check-title">Check for GitHub updates</span>
+              <span class="check-hint">Unpacked dev installs only</span>
+            </span>
+          </label>
+
+          <p id="managed-policy-note" class="managed-note" hidden>
+            Some settings are managed by your organization.
+          </p>
 
           <div class="settings-actions">
             <button id="save-settings-btn" class="primary-btn full-width" type="submit">

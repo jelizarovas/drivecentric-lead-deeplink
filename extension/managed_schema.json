@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "properties": {
+    "fallbackUrl": {
+      "title": "DriveCentric Fallback URL",
+      "description": "HTTPS DriveCentric URL opened when no DriveCentric tab or PWA window is running.",
+      "type": "string"
+    },
+    "crmStoreId": {
+      "title": "Default Store GUID Guard",
+      "description": "Optional default DriveCentric Store GUID (UUID) enforced when deeplinks omit storeId.",
+      "type": "string"
+    },
+    "modalBehavior": {
+      "title": "Modal Behavior",
+      "description": "How to handle an already-open lead modal when opening a new lead.",
+      "type": "string",
+      "enum": ["auto-close", "stack", "block"]
+    },
+    "checkForUpdates": {
+      "title": "Check for GitHub Updates",
+      "description": "Allow unpacked development installs to check GitHub Releases for newer versions. Disabled automatically for store/enterprise installs.",
+      "type": "boolean"
+    },
+    "disableExport": {
+      "title": "Disable Smart List Export",
+      "description": "When true, disables bulk CSV export and active-field scanning from DriveCentric Smart Lists.",
+      "type": "boolean"
+    },
+    "allowedLinkOrigins": {
+      "title": "Allowed Deeplink Source Origins",
+      "description": "Optional list of allowed web origins or wildcard patterns (e.g. 'https://app.company.com', 'http://localhost:*', 'https://*.ts.net', 'http://100.*:*'). Empty allows any HTTP(S) origin.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
