@@ -179,6 +179,7 @@ test('filter presets & data-layer stage exclusions: Tier-2 sender guards, RxJS O
   assert.match(openerJs, /rollbackUnemitted/);
   assert.match(openerJs, /shouldExcludeLeadItem/);
   assert.match(openerJs, /\[PipelineView Applied Filters\] Clear Filters/);
+  assert.match(openerJs, /\[PipelineView Open Filters\] Add active filter/);
   assert.match(openerJs, /\[PipelineView Applied Filters\] Set Date filter/);
   assert.match(openerJs, /action === 'switch-store'/);
   assert.match(bgJs, /async function switchStoreInDriveCentric/);

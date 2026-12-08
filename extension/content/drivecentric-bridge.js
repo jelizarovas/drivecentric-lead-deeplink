@@ -14,6 +14,7 @@
   const STORAGE_KEY = 'dcExportFieldConfigV3';
   const LEGACY_STORAGE_KEY = 'dcExportFieldConfigV2';
   const PRESETS_STORAGE_KEY = 'dcFilterPresetsV1';
+  const APPT_PRESETS_STORAGE_KEY = 'dcAppointmentFilterPresetsV1';
   const STAGE_EXCLUSIONS_STORAGE_KEY = 'dcStageExclusionsV1';
   const BRIDGE_VERSION = (() => {
     try {
@@ -245,7 +246,12 @@
     leads: getDefaultConfig('leads'),
     appointments: getDefaultConfig('appointments')
   };
-  let savedFilterPresets = [];
+  let savedFilterPresetsByView = { leads: [], appointments: [] };
+  const getPresetsScope = () => (getCurrentViewType() === 'appointments' ? 'appointments' : 'leads');
+  const getActivePresets = (scope = getPresetsScope()) => savedFilterPresetsByView[scope] || [];
+  const setActivePresets = (list, scope = getPresetsScope()) => {
+    savedFilterPresetsByView[scope] = Array.isArray(list) ? list : [];
+  };
   let activeExcludedStages = [];
   let stageExclusionsSynced = false;
 
@@ -332,6 +338,7 @@
         STORAGE_KEY,
         LEGACY_STORAGE_KEY,
         PRESETS_STORAGE_KEY,
+        APPT_PRESETS_STORAGE_KEY,
         STAGE_EXCLUSIONS_STORAGE_KEY
       ]);
       const v3 = data?.[STORAGE_KEY];
@@ -340,14 +347,17 @@
         leads: normalizeConfig(v3?.leads || legacy, 'leads'),
         appointments: normalizeConfig(v3?.appointments, 'appointments')
       };
-      savedFilterPresets = sanitizeLoadedPresets(data?.[PRESETS_STORAGE_KEY]);
+      savedFilterPresetsByView = {
+        leads: sanitizeLoadedPresets(data?.[PRESETS_STORAGE_KEY]),
+        appointments: sanitizeLoadedPresets(data?.[APPT_PRESETS_STORAGE_KEY])
+      };
       activeExcludedStages = normalizeExcludedStages(data?.[STAGE_EXCLUSIONS_STORAGE_KEY]);
     } catch {
       exportConfigs = {
         leads: getDefaultConfig('leads'),
         appointments: getDefaultConfig('appointments')
       };
-      savedFilterPresets = [];
+      savedFilterPresetsByView = { leads: [], appointments: [] };
       activeExcludedStages = [];
     }
   }
@@ -362,12 +372,13 @@
     }
   }
 
-  async function saveFilterPresets() {
+  async function saveFilterPresets(scope = getPresetsScope()) {
     if (!hasValidRuntime() || !chrome.storage?.local) return false;
     try {
-      const bounded = savedFilterPresets.slice(0, MAX_SAVED_PRESETS);
-      await chrome.storage.local.set({ [PRESETS_STORAGE_KEY]: bounded });
-      savedFilterPresets = bounded;
+      const storageKey = scope === 'appointments' ? APPT_PRESETS_STORAGE_KEY : PRESETS_STORAGE_KEY;
+      const bounded = getActivePresets(scope).slice(0, MAX_SAVED_PRESETS);
+      await chrome.storage.local.set({ [storageKey]: bounded });
+      setActivePresets(bounded, scope);
       return true;
     } catch {
       return false;
@@ -2311,21 +2322,34 @@
       return false;
     }
     try {
-      const presetExcluded = normalizeExcludedStages(preset.excludedStages ?? preset.stageExclusions);
+      const isLeadsView = getCurrentViewType() === 'leads';
+      const presetExcluded = isLeadsView
+        ? normalizeExcludedStages(preset.excludedStages ?? preset.stageExclusions)
+        : undefined;
+      const rawFilters = preset.filters && typeof preset.filters === 'object' ? preset.filters : {};
+      const activeList = Array.isArray(preset.activeFilters) ? preset.activeFilters : null;
+      const filteredFilters = {};
+      for (const [k, v] of Object.entries(rawFilters)) {
+        if (isKeyActiveInPreset(k, activeList)) {
+          filteredFilters[k] = v;
+        }
+      }
       const res = await chrome.runtime.sendMessage({
         type: 'DC_APPLY_PIPELINE_FILTERS',
-        filters: preset.filters || {},
-        rollingDate: preset.rollingDate || 'keep',
-        excludedStages: presetExcluded
+        filters: filteredFilters,
+        rollingDate: isLeadsView ? preset.rollingDate || 'keep' : 'keep',
+        ...(isLeadsView ? { excludedStages: presetExcluded } : {})
       });
       if (!res?.ok) {
         showBanner(res?.error || 'Could not apply preset.', 'warn');
         return false;
       }
-      activeExcludedStages = presetExcluded;
-      await saveStageExclusions();
+      if (isLeadsView) {
+        activeExcludedStages = presetExcluded;
+        await saveStageExclusions();
+        syncStageFilterPill();
+      }
       updatePresetsButtonLabel();
-      syncStageFilterPill();
       startBoundedMountWatch();
       showBanner(`Applied preset "${preset.name}".`, 'success', { durationMs: 3200 });
       return true;
@@ -2411,7 +2435,8 @@
   }
 
   function isKeyActiveInPreset(key, activeFiltersList) {
-    if (!Array.isArray(activeFiltersList) || activeFiltersList.length === 0) return true;
+    if (!Array.isArray(activeFiltersList)) return true;
+    if (activeFiltersList.length === 0) return false;
     const normalized = new Set(
       activeFiltersList.map((entry) => String(entry || '').trim().toLowerCase().replace(/[^a-z]/g, ''))
     );
@@ -2447,6 +2472,7 @@
       const match = ROLLING_DATE_OPTIONS.find((o) => o.value === rolling);
       if (match) {
         rows.push({
+          key: 'date',
           category: 'Date',
           icon: 'calendar',
           text: match.label.replace(/\s*\(rolling\)$/i, '')
@@ -2455,7 +2481,7 @@
     } else if (rolling !== 'clear' && isKeyActiveInPreset('date', activeList)) {
       const dateStr = formatCompactDateRange(f.date);
       if (dateStr) {
-        rows.push({ category: 'Date', icon: 'calendar', text: dateStr });
+        rows.push({ key: 'date', category: 'Date', icon: 'calendar', text: dateStr });
       }
     }
 
@@ -2470,13 +2496,13 @@
       } else {
         label = `${f.users.length} ${f.users.length === 1 ? 'user' : 'users'}`;
       }
-      rows.push({ category: 'Users', icon: 'user', text: label });
+      rows.push({ key: 'users', category: 'Users', icon: 'user', text: label });
     }
 
     // Stages
     const excl = normalizeExcludedStages(preset?.excludedStages ?? preset?.stageExclusions);
     if (excl.length > 0) {
-      rows.push({ category: 'Stages', icon: 'layers', text: formatPresetStageSummary(excl) });
+      rows.push({ key: 'stages', category: 'Stages', icon: 'layers', text: formatPresetStageSummary(excl) });
     }
 
     // Other array filters
@@ -2506,15 +2532,25 @@
       } else {
         label = `${f[key].length} ${f[key].length === 1 ? singular : plural}`;
       }
-      rows.push({ category, icon: 'filter', text: label });
+      rows.push({ key, category, icon: 'filter', text: label });
     }
 
     if (
       isKeyActiveInPreset('appointmentConfirmationStatus', activeList) &&
-      f.appointmentConfirmationStatus
+      f.appointmentConfirmationStatus !== undefined &&
+      f.appointmentConfirmationStatus !== null
     ) {
-      const confLabel = extractFilterItemLabel(f.appointmentConfirmationStatus) || 'Confirmed filter';
-      rows.push({ category: 'Confirmation', icon: 'filter', text: confLabel });
+      const rawConf =
+        typeof f.appointmentConfirmationStatus === 'object'
+          ? f.appointmentConfirmationStatus.confirmed
+          : f.appointmentConfirmationStatus;
+      const confLabel =
+        rawConf === true
+          ? 'Confirmed'
+          : rawConf === false
+            ? 'Unconfirmed'
+            : extractFilterItemLabel(f.appointmentConfirmationStatus) || 'Confirmation';
+      rows.push({ key: 'appointmentConfirmationStatus', category: 'Confirmation', icon: 'filter', text: confLabel });
     }
 
     return rows;
@@ -2566,13 +2602,14 @@
     const listWrap = document.createElement('div');
     listWrap.className = 'dc-pp-list';
 
-    const visiblePresets = savedFilterPresets.filter((p) => !p.hiddenInMenu);
+    const scopedPresets = getActivePresets();
+    const visiblePresets = scopedPresets.filter((p) => !p.hiddenInMenu);
 
     if (visiblePresets.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'dc-pp-empty';
       empty.textContent =
-        savedFilterPresets.length > 0 ? 'All saved presets are hidden' : 'No saved presets yet';
+        scopedPresets.length > 0 ? 'All saved presets are hidden' : 'No saved presets yet';
       listWrap.appendChild(empty);
     } else {
       for (const preset of visiblePresets) {
@@ -2683,16 +2720,20 @@
     closeStagePopover();
     closePresetsPopover();
 
+    const scope = getPresetsScope();
+    const isLeadsView = scope === 'leads';
     const isEditing = Boolean(editingPreset && editingPreset.id);
     const triggerEl = document.getElementById(PRESETS_BTN_ID);
     let modalAlive = true;
     let snapshot = isEditing
       ? {
-          filters: editingPreset.filters || {},
-          activeFilters: Array.isArray(editingPreset.activeFilters) ? editingPreset.activeFilters : [],
-          excludedStages: normalizeExcludedStages(
-            editingPreset.excludedStages ?? editingPreset.stageExclusions
-          )
+          filters: editingPreset.filters ? JSON.parse(JSON.stringify(editingPreset.filters)) : {},
+          activeFilters: Array.isArray(editingPreset.activeFilters)
+            ? [...editingPreset.activeFilters]
+            : null,
+          excludedStages: isLeadsView
+            ? normalizeExcludedStages(editingPreset.excludedStages ?? editingPreset.stageExclusions)
+            : []
         }
       : null;
 
@@ -2804,7 +2845,38 @@
         const dt = document.createElement('dt');
         dt.textContent = r.category;
         const dd = document.createElement('dd');
-        dd.textContent = r.text;
+        dd.className = 'dc-preset-summary-val';
+        const txt = document.createElement('span');
+        txt.textContent = r.text;
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'dc-preset-summary-rm';
+        removeBtn.textContent = '×';
+        removeBtn.title = `Remove ${r.category}`;
+        removeBtn.setAttribute('aria-label', `Remove ${r.category}`);
+        removeBtn.addEventListener('click', (e) => {
+          if (!e.isTrusted || !snapshot) return;
+          if (r.key === 'stages') {
+            snapshot.excludedStages = [];
+          } else if (r.key === 'date') {
+            if (rollingSelect.value !== 'keep') rollingSelect.value = 'keep';
+            if (snapshot.filters) delete snapshot.filters.date;
+            if (Array.isArray(snapshot.activeFilters)) {
+              snapshot.activeFilters = snapshot.activeFilters.filter(
+                (k) => String(k || '').toLowerCase() !== 'date'
+              );
+            }
+          } else if (r.key) {
+            if (snapshot.filters) delete snapshot.filters[r.key];
+            if (Array.isArray(snapshot.activeFilters)) {
+              snapshot.activeFilters = snapshot.activeFilters.filter(
+                (k) => String(k || '').toLowerCase() !== r.key.toLowerCase()
+              );
+            }
+          }
+          renderSummary();
+        });
+        dd.append(txt, removeBtn);
         summaryList.append(dt, dd);
       }
     };
@@ -2827,7 +2899,7 @@
           snapshot = {
             filters: res.result?.filters || {},
             activeFilters: Array.isArray(res.result?.activeFilters) ? res.result.activeFilters : [],
-            excludedStages: [...activeExcludedStages]
+            excludedStages: isLeadsView ? [...activeExcludedStages] : []
           };
           saveBtn.disabled = false;
           renderSummary();
@@ -2851,7 +2923,11 @@
     rollingSelect.addEventListener('change', renderSummary);
     renderSummary();
 
-    body.append(nameLabel, nameInput, rollingLabel, rollingSelect, summaryHead, summaryList, errorEl);
+    if (isLeadsView) {
+      body.append(nameLabel, nameInput, rollingLabel, rollingSelect, summaryHead, summaryList, errorEl);
+    } else {
+      body.append(nameLabel, nameInput, summaryHead, summaryList, errorEl);
+    }
 
     const footer = document.createElement('footer');
     footer.className = 'dc-preset-footer';
@@ -2916,23 +2992,39 @@
       }
       saveBtn.disabled = true;
       try {
-        const prevPresets = [...savedFilterPresets];
+        const currentPresets = getActivePresets(scope);
+        const prevPresets = [...currentPresets];
+        const rawSnapFilters = snapshot.filters && typeof snapshot.filters === 'object' ? snapshot.filters : {};
+        const snapActiveList = Array.isArray(snapshot.activeFilters) ? snapshot.activeFilters : null;
+        const cleanedFilters = {};
+        const cleanedActiveFilters = [];
+        for (const [k, v] of Object.entries(rawSnapFilters)) {
+          if (!isKeyActiveInPreset(k, snapActiveList)) continue;
+          const isPresent = Array.isArray(v) ? v.length > 0 : Boolean(v);
+          if (!isPresent) continue;
+          cleanedFilters[k] = v;
+          cleanedActiveFilters.push(k);
+        }
+
         if (isEditing) {
-          savedFilterPresets = savedFilterPresets.map((p) =>
-            p.id === editingPreset.id
-              ? {
-                  ...p,
-                  name,
-                  filters: snapshot.filters || {},
-                  activeFilters: Array.isArray(snapshot.activeFilters) ? snapshot.activeFilters : [],
-                  rollingDate: rollingSelect.value || 'keep',
-                  excludedStages: [...snapshot.excludedStages]
-                }
-              : p
+          setActivePresets(
+            currentPresets.map((p) =>
+              p.id === editingPreset.id
+                ? {
+                    ...p,
+                    name,
+                    filters: cleanedFilters,
+                    activeFilters: cleanedActiveFilters,
+                    rollingDate: isLeadsView ? rollingSelect.value || 'keep' : 'keep',
+                    excludedStages: isLeadsView ? [...snapshot.excludedStages] : []
+                  }
+                : p
+            ),
+            scope
           );
-          const ok = await saveFilterPresets();
+          const ok = await saveFilterPresets(scope);
           if (!ok) {
-            savedFilterPresets = prevPresets;
+            setActivePresets(prevPresets, scope);
             errorEl.textContent = 'Could not save preset to browser storage (quota or permission error).';
             saveBtn.disabled = false;
             return;
@@ -2940,8 +3032,8 @@
           openPresetsModal();
           showBanner(`Updated preset "${name}".`, 'success', { durationMs: 3000 });
         } else {
-          if (savedFilterPresets.length >= MAX_SAVED_PRESETS) {
-            const exists = savedFilterPresets.some((p) => p.name.toLowerCase() === name.toLowerCase());
+          if (currentPresets.length >= MAX_SAVED_PRESETS) {
+            const exists = currentPresets.some((p) => p.name.toLowerCase() === name.toLowerCase());
             if (!exists) {
               errorEl.textContent = `Maximum of ${MAX_SAVED_PRESETS} presets reached. Delete one in Manage Presets first.`;
               saveBtn.disabled = false;
@@ -2951,20 +3043,20 @@
           const preset = {
             id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             name,
-            filters: snapshot.filters || {},
-            activeFilters: Array.isArray(snapshot.activeFilters) ? snapshot.activeFilters : [],
-            rollingDate: rollingSelect.value || 'keep',
-            excludedStages: [...snapshot.excludedStages],
+            filters: cleanedFilters,
+            activeFilters: cleanedActiveFilters,
+            rollingDate: isLeadsView ? rollingSelect.value || 'keep' : 'keep',
+            excludedStages: isLeadsView ? [...snapshot.excludedStages] : [],
             hiddenInMenu: false,
             createdAt: new Date().toISOString()
           };
-          savedFilterPresets = [
-            preset,
-            ...savedFilterPresets.filter((p) => p.name.toLowerCase() !== name.toLowerCase())
-          ];
-          const ok = await saveFilterPresets();
+          setActivePresets(
+            [preset, ...currentPresets.filter((p) => p.name.toLowerCase() !== name.toLowerCase())],
+            scope
+          );
+          const ok = await saveFilterPresets(scope);
           if (!ok) {
-            savedFilterPresets = prevPresets;
+            setActivePresets(prevPresets, scope);
             errorEl.textContent = 'Could not save preset to browser storage (quota or permission error).';
             saveBtn.disabled = false;
             return;
@@ -3021,15 +3113,11 @@
     const body = document.createElement('div');
     body.className = 'dc-preset-body dc-manage-body';
 
-    // 1. Saved Presets List
-    const listSec = document.createElement('div');
-    listSec.className = 'dc-pm-section';
-    const listLabel = document.createElement('div');
-    listLabel.className = 'dc-pm-section-title';
-    listLabel.textContent = 'Saved Presets';
+    // Saved Presets List
     const listWrap = document.createElement('div');
     listWrap.className = 'dc-pm-list';
 
+    const scope = getPresetsScope();
     let dragPresetId = null;
 
     function clearDropIndicators() {
@@ -3040,7 +3128,8 @@
 
     function renderPresetsList() {
       listWrap.replaceChildren();
-      if (!savedFilterPresets.length) {
+      const presetsList = getActivePresets(scope);
+      if (!presetsList.length) {
         const empty = document.createElement('div');
         empty.className = 'dc-preset-hint';
         empty.textContent = 'No saved presets yet. Set your DriveCentric filters, then click Save Filters.';
@@ -3048,7 +3137,7 @@
         return;
       }
 
-      for (const preset of savedFilterPresets) {
+      for (const preset of presetsList) {
         const item = document.createElement('div');
         item.className = preset.hiddenInMenu ? 'dc-pm-item is-hidden-in-menu' : 'dc-pm-item';
         item.draggable = true;
@@ -3092,19 +3181,20 @@
           }
           const rect = item.getBoundingClientRect();
           const dropAfter = e.clientY > rect.top + rect.height / 2;
-          const fromIdx = savedFilterPresets.findIndex((p) => p.id === dragPresetId);
-          const toIdx = savedFilterPresets.findIndex((p) => p.id === preset.id);
+          const current = getActivePresets(scope);
+          const fromIdx = current.findIndex((p) => p.id === dragPresetId);
+          const toIdx = current.findIndex((p) => p.id === preset.id);
           dragPresetId = null;
           clearDropIndicators();
           if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
 
-          const next = [...savedFilterPresets];
+          const next = [...current];
           const [moved] = next.splice(fromIdx, 1);
           const insertIdx =
             fromIdx < toIdx ? (dropAfter ? toIdx : toIdx - 1) : dropAfter ? toIdx + 1 : toIdx;
           next.splice(insertIdx, 0, moved);
-          savedFilterPresets = next;
-          await saveFilterPresets();
+          setActivePresets(next, scope);
+          await saveFilterPresets(scope);
           renderPresetsList();
         });
 
@@ -3124,7 +3214,11 @@
         meta.className = 'dc-pm-item-meta';
         const rows = buildPresetDetailRows(preset);
         meta.textContent =
-          rows.length > 0 ? rows.map((r) => r.text).join(' · ') : 'All leads';
+          rows.length > 0
+            ? rows.map((r) => r.text).join(' · ')
+            : scope === 'appointments'
+              ? 'All appointments'
+              : 'All leads';
         info.append(pName, meta);
 
         const actions = document.createElement('div');
@@ -3159,7 +3253,7 @@
         visBtn.addEventListener('click', async (e) => {
           if (!e.isTrusted) return;
           preset.hiddenInMenu = !preset.hiddenInMenu;
-          await saveFilterPresets();
+          await saveFilterPresets(scope);
           renderPresetsList();
         });
 
@@ -3180,8 +3274,11 @@
         delBtn.setAttribute('aria-label', `Delete ${preset.name}`);
         delBtn.addEventListener('click', async (e) => {
           if (!e.isTrusted) return;
-          savedFilterPresets = savedFilterPresets.filter((p) => p.id !== preset.id);
-          await saveFilterPresets();
+          setActivePresets(
+            getActivePresets(scope).filter((p) => p.id !== preset.id),
+            scope
+          );
+          await saveFilterPresets(scope);
           renderPresetsList();
         });
 
@@ -3192,77 +3289,8 @@
     }
 
     renderPresetsList();
-    listSec.append(listLabel, listWrap);
-
-    // 2. Quick Date Range
-    const dateSec = document.createElement('div');
-    dateSec.className = 'dc-pm-section';
-    const dateLabel = document.createElement('div');
-    dateLabel.className = 'dc-pm-section-title';
-    dateLabel.textContent = 'Quick Date Range';
-    const dateChipsRow = document.createElement('div');
-    dateChipsRow.className = 'dc-pm-chips';
-
-    for (const { value, label } of QUICK_DATE_CHIPS) {
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'dc-pm-chip';
-      chip.textContent = label;
-      chip.addEventListener('click', async (e) => {
-        if (!e.isTrusted) return;
-        if (!hasValidRuntime()) {
-          showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
-          return;
-        }
-        chip.disabled = true;
-        try {
-          const res = await chrome.runtime.sendMessage({
-            type: 'DC_APPLY_PIPELINE_FILTERS',
-            dateOnly: true,
-            rollingDate: value
-          });
-          if (!res?.ok) {
-            showBanner(res?.error || 'Could not update date filter.', 'warn');
-          } else {
-            showBanner(
-              value === 'clear' ? 'Cleared date filter.' : `Applied date range: ${label}.`,
-              'success',
-              { durationMs: 3000 }
-            );
-            cleanup();
-          }
-        } catch {
-          showBanner('Could not reach DriveCentric tab — refresh to reconnect.', 'warn');
-        } finally {
-          chip.disabled = false;
-        }
-      });
-      dateChipsRow.appendChild(chip);
-    }
-    dateSec.append(dateLabel, dateChipsRow);
-
-    body.append(listSec, dateSec);
-
-    const footer = document.createElement('footer');
-    footer.className = 'dc-preset-footer';
-
-    const doneBtn = document.createElement('button');
-    doneBtn.type = 'button';
-    doneBtn.className = 'dc-preset-secondary';
-    doneBtn.textContent = 'Close';
-    doneBtn.addEventListener('click', () => cleanup());
-
-    const newBtn = document.createElement('button');
-    newBtn.type = 'button';
-    newBtn.className = 'dc-preset-primary';
-    newBtn.textContent = 'Save Filters';
-    newBtn.addEventListener('click', (e) => {
-      if (!e.isTrusted) return;
-      openSavePresetModal();
-    });
-
-    footer.append(doneBtn, newBtn);
-    dialog.append(header, body, footer);
+    body.appendChild(listWrap);
+    dialog.append(header, body);
     backdrop.appendChild(dialog);
 
     const onEsc = (e) => {
@@ -3575,6 +3603,37 @@
         color: var(--color-text-dropdown, #FCFCFC);
         font-weight: 600;
         overflow-wrap: anywhere;
+      }
+      .dc-native-presets .dc-preset-summary-val {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .dc-native-presets .dc-preset-summary-rm {
+        width: 22px;
+        height: 22px;
+        min-width: 22px !important;
+        padding: 0 !important;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--color-text-lighter, #9B9B9B) !important;
+        font-size: 16px !important;
+        line-height: 1 !important;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+      .dc-native-presets .dc-preset-summary-rm:hover {
+        background: var(--color-list-item-dark-hover, #474A52);
+        color: var(--color-red, #FF4C5C) !important;
+      }
+      .dc-native-presets .dc-preset-summary-rm:focus-visible {
+        outline: 2px solid var(--color-primary-bright, #7864AF);
+        outline-offset: -1px;
       }
       .dc-native-presets .dc-preset-hint {
         margin: 0;
@@ -4124,9 +4183,10 @@
   }
 
   function ensurePresetsButton(anchorParent, insertBeforeNode) {
-    const isLeads = getCurrentViewType() === 'leads';
+    const view = getCurrentViewType();
+    const isSupported = view === 'leads' || view === 'appointments';
     let btn = document.getElementById(PRESETS_BTN_ID);
-    if (!isLeads) {
+    if (!isSupported) {
       if (btn) btn.remove();
       closePresetsPopover();
       return;
@@ -4154,14 +4214,17 @@
 
     anchorParent.insertBefore(btn, insertBeforeNode);
     updatePresetsButtonLabel();
-    syncStageFilterPill();
 
-    // Reconcile saved stage exclusions on Leads mount (including empty list to clear stale state).
-    if (!stageExclusionsSynced) {
-      const shouldRefresh = countActiveStageExclusions() > 0;
-      applyStageExclusionsToPage(activeExcludedStages, { refresh: shouldRefresh, silent: true }).then((ok) => {
-        if (ok) stageExclusionsSynced = true;
-      });
+    if (view === 'leads') {
+      syncStageFilterPill();
+
+      // Reconcile saved stage exclusions on Leads mount (including empty list to clear stale state).
+      if (!stageExclusionsSynced) {
+        const shouldRefresh = countActiveStageExclusions() > 0;
+        applyStageExclusionsToPage(activeExcludedStages, { refresh: shouldRefresh, silent: true }).then((ok) => {
+          if (ok) stageExclusionsSynced = true;
+        });
+      }
     }
   }
 

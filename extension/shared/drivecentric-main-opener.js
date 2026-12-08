@@ -135,28 +135,40 @@ export async function executeDriveCentricRequest(request) {
 
     if (getPipelineFilters || applyPipelineFilters || setStageExclusions) {
       let leadsDataSvc = null;
+      let ngrxStore = null;
       for (const testability of testabilities) {
         const records = testability?._destroyRef?.records;
         if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
         for (const record of records.values()) {
           const svc = record?.value;
+          if (!svc || typeof svc !== 'object') continue;
           if (
-            svc &&
-            typeof svc === 'object' &&
+            !leadsDataSvc &&
             typeof svc.getData === 'function' &&
             typeof svc.smartListService?.getSmartListDetails === 'function' &&
             svc.currentSmartListService &&
             svc.store
           ) {
             leadsDataSvc = svc;
-            break;
+          }
+          if (
+            !ngrxStore &&
+            typeof svc.dispatch === 'function' &&
+            typeof svc.subscribe === 'function' &&
+            typeof svc.select === 'function'
+          ) {
+            ngrxStore = svc;
           }
         }
-        if (leadsDataSvc) break;
       }
 
-      if (!leadsDataSvc) {
-        return { status: 'unavailable', detail: 'Open the Leads Smart List to use filter presets.' };
+      const pipelineStore = leadsDataSvc?.store || ngrxStore;
+
+      if (setStageExclusions && !leadsDataSvc) {
+        return { status: 'unavailable', detail: 'Open the Leads Smart List to use stage filters.' };
+      }
+      if (!pipelineStore) {
+        return { status: 'unavailable', detail: 'Open Leads or Appointments to use filter presets.' };
       }
 
       const STAGE_EXCL_SYM = Symbol.for('dcLeadDeeplinkStageExclusionsV1');
@@ -555,7 +567,7 @@ export async function executeDriveCentricRequest(request) {
 
       const readCurrentStoreFilters = () =>
         new Promise((resolve) => {
-          if (typeof leadsDataSvc.store?.subscribe !== 'function') {
+          if (typeof pipelineStore?.subscribe !== 'function') {
             resolve(null);
             return;
           }
@@ -568,7 +580,7 @@ export async function executeDriveCentricRequest(request) {
               resolve(null);
             }
           }, 3000);
-          sub = leadsDataSvc.store.subscribe((st) => {
+          sub = pipelineStore.subscribe((st) => {
             if (settled) return;
             settled = true;
             window.clearTimeout(timer);
@@ -580,15 +592,28 @@ export async function executeDriveCentricRequest(request) {
 
       if (getPipelineFilters) {
         const applied = await readCurrentStoreFilters();
-        const safeFilters = applied?.filters ? JSON.parse(JSON.stringify(applied.filters)) : null;
-        const safeActiveFilters = Array.isArray(applied?.activeFilters)
+        const hasActiveList = Array.isArray(applied?.activeFilters);
+        const safeActiveFilters = hasActiveList
           ? JSON.parse(JSON.stringify(applied.activeFilters))
           : [];
+        const rawFilters = applied?.filters ? JSON.parse(JSON.stringify(applied.filters)) : {};
+        let safeFilters = rawFilters;
+        if (hasActiveList) {
+          const activeSet = new Set(
+            safeActiveFilters.map((entry) => String(entry || '').trim().toLowerCase())
+          );
+          safeFilters = {};
+          for (const [k, v] of Object.entries(rawFilters)) {
+            if (activeSet.has(k.toLowerCase())) {
+              safeFilters[k] = v;
+            }
+          }
+        }
         return {
           status: 'ready',
           filters: safeFilters,
           activeFilters: safeActiveFilters,
-          excludedStages: normalizeExcludedStages(window[STAGE_EXCL_SYM])
+          excludedStages: leadsDataSvc ? normalizeExcludedStages(window[STAGE_EXCL_SYM]) : []
         };
       }
 
@@ -614,8 +639,8 @@ export async function executeDriveCentricRequest(request) {
           }
           if (triggered) break;
         }
-        if (!triggered && typeof leadsDataSvc.store?.dispatch === 'function') {
-          leadsDataSvc.store.dispatch({
+        if (!triggered && typeof pipelineStore?.dispatch === 'function') {
+          pipelineStore.dispatch({
             type: '[PipelineView Applied Filters] Filters has changed event'
           });
         }
@@ -634,13 +659,13 @@ export async function executeDriveCentricRequest(request) {
       }
 
       if (applyPipelineFilters) {
-        if (request?.excludedStages !== undefined || request?.stageExclusions !== undefined) {
+        if (leadsDataSvc && (request?.excludedStages !== undefined || request?.stageExclusions !== undefined)) {
           installStageFilterHook(leadsDataSvc, request?.excludedStages ?? request?.stageExclusions);
         }
 
         const dispatch = (action) => {
-          if (typeof leadsDataSvc.store?.dispatch === 'function') {
-            leadsDataSvc.store.dispatch(action);
+          if (typeof pipelineStore?.dispatch === 'function') {
+            pipelineStore.dispatch(action);
           }
         };
 
@@ -650,6 +675,7 @@ export async function executeDriveCentricRequest(request) {
           if (request?.rollingDate === 'clear') {
             dispatch({ type: '[PipelineView Applied Filters] Clear Date filter' });
           } else if (rollingDateObj) {
+            dispatch({ type: '[PipelineView Open Filters] Add active filter', filter: 'date' });
             dispatch({ type: '[PipelineView Applied Filters] Set Date filter', date: rollingDateObj });
           }
           return { status: 'ready', dateOnly: true };
@@ -677,25 +703,38 @@ export async function executeDriveCentricRequest(request) {
         let appliedCount = 0;
         for (const [key, actionType] of arrayDispatchMap) {
           if (Array.isArray(f[key]) && f[key].length > 0) {
+            dispatch({ type: '[PipelineView Open Filters] Add active filter', filter: key });
             dispatch({ type: actionType, [key]: f[key] });
             appliedCount += 1;
           }
         }
 
-        if (f.appointmentConfirmationStatus) {
-          dispatch({
-            type: '[PipelineView Applied Filters] Set Appointment Confirmation Status filter',
-            appointmentConfirmationStatus: f.appointmentConfirmationStatus
-          });
-          appliedCount += 1;
+        if (f.appointmentConfirmationStatus !== undefined && f.appointmentConfirmationStatus !== null) {
+          const confirmedVal =
+            typeof f.appointmentConfirmationStatus === 'object'
+              ? f.appointmentConfirmationStatus.confirmed
+              : f.appointmentConfirmationStatus;
+          if (confirmedVal !== undefined) {
+            dispatch({
+              type: '[PipelineView Open Filters] Add active filter',
+              filter: 'appointmentConfirmationStatus'
+            });
+            dispatch({
+              type: '[PipelineView Applied Filters] Set Appointment Confirmation Status filter',
+              confirmed: confirmedVal
+            });
+            appliedCount += 1;
+          }
         }
 
         if (request?.rollingDate === 'clear') {
           // leave date cleared
         } else if (rollingDateObj) {
+          dispatch({ type: '[PipelineView Open Filters] Add active filter', filter: 'date' });
           dispatch({ type: '[PipelineView Applied Filters] Set Date filter', date: rollingDateObj });
           appliedCount += 1;
         } else if (f.date && typeof f.date === 'object') {
+          dispatch({ type: '[PipelineView Open Filters] Add active filter', filter: 'date' });
           dispatch({ type: '[PipelineView Applied Filters] Set Date filter', date: f.date });
           appliedCount += 1;
         }
