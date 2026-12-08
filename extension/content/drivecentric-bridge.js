@@ -294,6 +294,14 @@
     const mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
     if (mode === 'never') return { mode: 'never' };
     if (mode !== 'older' && mode !== 'within') return null;
+    if (raw.unit === 'today') {
+      return {
+        mode,
+        amount: 1,
+        unit: 'today',
+        includeNever: mode === 'older' ? raw.includeNever !== false : false
+      };
+    }
     const unit = raw.unit === 'hours' ? 'hours' : 'days';
     const maxAmount = unit === 'hours' ? 8760 : 3650;
     const amount = Math.round(Number(raw.amount));
@@ -310,6 +318,9 @@
     const clean = normalizeLastAttemptFilter(filter);
     if (!clean) return '';
     if (clean.mode === 'never') return 'Never attempted';
+    if (clean.unit === 'today') {
+      return clean.mode === 'older' ? 'Before today' : 'Today';
+    }
     const unitShort = clean.unit === 'hours' ? 'h' : 'd';
     if (clean.mode === 'older') {
       return clean.unit === 'hours'
@@ -2640,6 +2651,7 @@
     const presetsRow = document.createElement('div');
     presetsRow.className = 'dc-attempt-chips';
     const quickChips = [
+      { amount: 1, unit: 'today', label: 'Today' },
       { amount: 24, unit: 'hours', label: '24h' },
       { amount: 3, unit: 'days', label: '3d' },
       { amount: 7, unit: 'days', label: '7d' },
@@ -2656,8 +2668,10 @@
         if (!e.isTrusted) return;
         draftAmount = q.amount;
         draftUnit = q.unit;
-        amountInput.value = String(draftAmount);
-        unitSelect.value = draftUnit;
+        if (q.unit !== 'today') {
+          amountInput.value = String(draftAmount);
+          unitSelect.value = draftUnit;
+        }
         syncDraftUi();
       });
       chipEls.push({ el: c, ...q });
@@ -2670,12 +2684,15 @@
     amountInput.type = 'number';
     amountInput.min = '1';
     amountInput.max = '3650';
-    amountInput.value = String(draftAmount);
+    amountInput.value = String(draftUnit === 'today' ? 3 : draftAmount);
     amountInput.setAttribute('aria-label', 'Time amount');
     amountInput.addEventListener('input', () => {
+      if (draftUnit === 'today') {
+        draftUnit = unitSelect.value === 'hours' ? 'hours' : 'days';
+      }
       const parsed = Math.round(Number(amountInput.value));
       if (Number.isFinite(parsed) && parsed >= 1) draftAmount = parsed;
-      syncChipHighlight();
+      syncDraftUi();
     });
     const unitSelect = document.createElement('select');
     unitSelect.setAttribute('aria-label', 'Time unit');
@@ -2688,12 +2705,17 @@
       opt.textContent = lbl;
       unitSelect.appendChild(opt);
     }
-    unitSelect.value = draftUnit;
+    unitSelect.value = draftUnit === 'hours' ? 'hours' : 'days';
     unitSelect.addEventListener('change', () => {
       draftUnit = unitSelect.value === 'hours' ? 'hours' : 'days';
-      syncChipHighlight();
+      const parsed = Math.round(Number(amountInput.value));
+      if (Number.isFinite(parsed) && parsed >= 1) draftAmount = parsed;
+      syncDraftUi();
     });
     customRow.append(amountInput, unitSelect);
+
+    const todayHint = document.createElement('div');
+    todayHint.className = 'dc-attempt-hint';
 
     const includeNeverLabel = document.createElement('label');
     includeNeverLabel.className = 'dc-attempt-check';
@@ -2722,15 +2744,21 @@
         b.classList.toggle('is-active', val === draftMode);
       }
       const isNever = draftMode === 'never';
+      const isToday = !isNever && draftUnit === 'today';
       presetsRow.hidden = isNever;
       customRow.hidden = isNever;
+      todayHint.hidden = !isToday;
+      todayHint.textContent =
+        draftMode === 'older'
+          ? 'Hides leads attempted since 12:00 AM today.'
+          : 'Shows leads attempted since 12:00 AM today.';
       includeNeverLabel.hidden = draftMode !== 'older';
       neverHint.hidden = !isNever;
       syncChipHighlight();
     };
 
     syncDraftUi();
-    body.append(modeRow, presetsRow, customRow, includeNeverLabel, neverHint);
+    body.append(modeRow, presetsRow, todayHint, customRow, includeNeverLabel, neverHint);
 
     const footer = document.createElement('div');
     footer.className = 'dc-stage-pop-footer';
@@ -2754,12 +2782,19 @@
       const next =
         draftMode === 'never'
           ? { mode: 'never' }
-          : normalizeLastAttemptFilter({
-              mode: draftMode,
-              amount: Number(amountInput.value),
-              unit: unitSelect.value,
-              includeNever: draftIncludeNever
-            });
+          : draftUnit === 'today'
+            ? normalizeLastAttemptFilter({
+                mode: draftMode,
+                amount: 1,
+                unit: 'today',
+                includeNever: draftIncludeNever
+              })
+            : normalizeLastAttemptFilter({
+                mode: draftMode,
+                amount: Number(amountInput.value),
+                unit: unitSelect.value,
+                includeNever: draftIncludeNever
+              });
       if (!next) {
         amountInput.focus();
         return;
@@ -4133,6 +4168,7 @@
           const chips = document.createElement('div');
           chips.className = 'dc-preset-ie-chips';
           for (const q of [
+            { amount: 1, unit: 'today', label: 'Today' },
             { amount: 24, unit: 'hours', label: '24h' },
             { amount: 3, unit: 'days', label: '3d' },
             { amount: 7, unit: 'days', label: '7d' },
@@ -4155,17 +4191,30 @@
           }
           bodyEl.appendChild(chips);
 
+          if (dUnit === 'today') {
+            const hint = document.createElement('div');
+            hint.className = 'dc-attempt-hint';
+            hint.textContent =
+              dMode === 'older'
+                ? 'Hides leads attempted since 12:00 AM today.'
+                : 'Shows leads attempted since 12:00 AM today.';
+            bodyEl.appendChild(hint);
+          }
+
           const custom = document.createElement('div');
           custom.className = 'dc-preset-custom-days';
           const numIn = document.createElement('input');
           numIn.type = 'number';
           numIn.min = '1';
           numIn.max = dUnit === 'hours' ? '8760' : '3650';
-          numIn.value = String(dAmount);
+          numIn.value = String(dUnit === 'today' ? 3 : dAmount);
           const attemptErrEl = document.createElement('div');
           attemptErrEl.className = 'dc-preset-error';
           attemptErrEl.setAttribute('role', 'alert');
           const validateAndCommitNum = () => {
+            if (dUnit === 'today') {
+              dUnit = unitSel.value === 'hours' ? 'hours' : 'days';
+            }
             const maxVal = dUnit === 'hours' ? 8760 : 3650;
             numIn.max = String(maxVal);
             const rawStr = numIn.value.trim();
@@ -4186,7 +4235,7 @@
             o.textContent = u;
             unitSel.appendChild(o);
           }
-          unitSel.value = dUnit;
+          unitSel.value = dUnit === 'hours' ? 'hours' : 'days';
           unitSel.addEventListener('change', () => {
             dUnit = unitSel.value === 'hours' ? 'hours' : 'days';
             validateAndCommitNum();
@@ -6172,7 +6221,8 @@
         width: 16px;
         height: 16px;
       }
-      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-hint {
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-hint,
+      .dc-preset-field-dropdown .dc-attempt-hint {
         font-size: 12px;
         color: var(--color-text-lighter, #9B9B9B);
       }

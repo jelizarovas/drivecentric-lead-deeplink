@@ -1351,6 +1351,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
     if (mode === 'never') return { mode: 'never' };
     if (mode !== 'older' && mode !== 'within') return null;
+    if (raw.unit === 'today') {
+      return {
+        mode,
+        amount: 1,
+        unit: 'today',
+        includeNever: mode === 'older' ? raw.includeNever !== false : false
+      };
+    }
     const unit = raw.unit === 'hours' ? 'hours' : 'days';
     const maxAmount = unit === 'hours' ? 8760 : 3650;
     const amount = Math.round(Number(raw.amount));

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DriveCentric Lead Deeplinks",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Open DriveCentric lead modals directly from drivecentric:// deeplinks in your active DriveCentric tab or installed PWA window.",
   "permissions": [
     "storage",
