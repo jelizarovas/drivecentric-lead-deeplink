@@ -167,7 +167,7 @@ test('filter presets & data-layer stage exclusions: Tier-2 sender guards, RxJS O
   for (const type of ['DC_GET_PIPELINE_FILTERS', 'DC_SET_STAGE_EXCLUSIONS', 'DC_APPLY_PIPELINE_FILTERS']) {
     const idx = bgJs.indexOf(`message.type === '${type}'`);
     assert.ok(idx !== -1, `background.js must handle ${type}`);
-    const slice = bgJs.slice(idx, idx + 360);
+    const slice = bgJs.slice(idx, idx + 1000);
     assert.match(slice, /isDriveCentricTopFrameSender\(sender\)/, `${type} must require DriveCentric top-frame sender`);
     assert.match(slice, /settings\.disableFilterPresets/, `${type} must honor managed disableFilterPresets policy`);
   }
@@ -313,4 +313,37 @@ test('store-switch safety: selectable-store precheck, modal guard, response vali
   });
   assert.equal(ok.result.status, 'switched');
   assert.equal(ok.changeStoreCalled, 1);
+});
+
+test('v0.2.3 features: default-off Tools toggles, sync persistence, Appointments stage/presets, and rolling dates', () => {
+  const bgJs = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+  const bridgeJs = fs.readFileSync(path.join(ROOT, 'extension/content/drivecentric-bridge.js'), 'utf8');
+  const popupHtml = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
+  const popupJs = fs.readFileSync(path.join(ROOT, 'extension/popup.js'), 'utf8');
+
+  // Default-off Tools toggles + sync/local timestamped persistence
+  assert.match(bgJs, /enableExport:\s*false/);
+  assert.match(bgJs, /enableStageFilter:\s*false/);
+  assert.match(bgJs, /enableFilterPresets:\s*false/);
+  assert.match(bgJs, /chrome\.storage\?\.sync\?\.get/);
+  assert.match(bgJs, /const updatedAt = Date\.now\(\)/);
+  assert.match(bgJs, /settingsSaveQueue/);
+  assert.match(bgJs, /dcFeatureFlags/);
+  assert.match(bgJs, /message\.type === 'DC_GET_FEATURE_FLAGS'/);
+  assert.match(popupHtml, /id="toggle-export"/);
+  assert.match(popupHtml, /id="toggle-stage-filter"/);
+  assert.match(popupHtml, /id="toggle-filter-presets"/);
+  assert.match(popupJs, /locked\.has\('enableExport'\)/);
+
+  // Export modal drag-and-drop without handles/numbers + left<->right drag
+  assert.doesNotMatch(bridgeJs, /dc-em-handle/);
+  assert.doesNotMatch(bridgeJs, /dc-em-index/);
+  assert.match(bridgeJs, /moveOrInsertSelectedColumn/);
+  assert.match(bridgeJs, /is-remove-target/);
+
+  // Appointments presets and dynamic rolling dates
+  assert.match(openerJs, /clampMonthsAgo/);
+  assert.match(bgJs, /sanitizeRollingDate/);
+  assert.match(bridgeJs, /dcAppointmentFilterPresetsV1/);
+  assert.match(bridgeJs, /areaName === 'managed'/);
 });

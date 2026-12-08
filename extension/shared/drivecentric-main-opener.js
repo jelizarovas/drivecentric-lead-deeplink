@@ -136,6 +136,7 @@ export async function executeDriveCentricRequest(request) {
     if (getPipelineFilters || applyPipelineFilters || setStageExclusions) {
       let leadsDataSvc = null;
       let ngrxStore = null;
+      let appointmentFiltersSvc = null;
       for (const testability of testabilities) {
         const records = testability?._destroyRef?.records;
         if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
@@ -159,16 +160,17 @@ export async function executeDriveCentricRequest(request) {
           ) {
             ngrxStore = svc;
           }
+          if (
+            !appointmentFiltersSvc &&
+            'selectedFilters' in svc &&
+            'dateRangeProvider' in svc &&
+            typeof svc.clearFilters === 'function' &&
+            typeof svc.saveFilters === 'function' &&
+            typeof svc.loadSavedFilters === 'function'
+          ) {
+            appointmentFiltersSvc = svc;
+          }
         }
-      }
-
-      const pipelineStore = leadsDataSvc?.store || ngrxStore;
-
-      if (setStageExclusions && !leadsDataSvc) {
-        return { status: 'unavailable', detail: 'Open the Leads Smart List to use stage filters.' };
-      }
-      if (!pipelineStore) {
-        return { status: 'unavailable', detail: 'Open Leads or Appointments to use filter presets.' };
       }
 
       const STAGE_EXCL_SYM = Symbol.for('dcLeadDeeplinkStageExclusionsV1');
@@ -204,7 +206,6 @@ export async function executeDriveCentricRequest(request) {
           if (Array.isArray(raw.excludedStages)) {
             for (const s of raw.excludedStages) addIfKnown(s);
           }
-          // Legacy boolean flags compatibility
           if (raw.dead) set.add('dead');
           if (raw.delivered) {
             set.add('delivered');
@@ -253,6 +254,326 @@ export async function executeDriveCentricRequest(request) {
         prefixEl.textContent = prefixText;
         counterWrap.insertBefore(prefixEl, counterWrap.firstChild);
       };
+
+      const clampMonthsAgo = (now, months) => {
+        const targetYear = now.getFullYear();
+        const targetMonth = now.getMonth() - months;
+        const probe = new Date(targetYear, targetMonth, 1, 0, 0, 0);
+        const lastDayOfTargetMonth = new Date(probe.getFullYear(), probe.getMonth() + 1, 0).getDate();
+        const day = Math.min(now.getDate(), lastDayOfTargetMonth);
+        return new Date(probe.getFullYear(), probe.getMonth(), day, 0, 0, 0);
+      };
+
+      const computeRollingDateRange = (mode, { inclusiveEnd = false } = {}) => {
+        if (!mode || mode === 'keep' || mode === 'clear') return null;
+        const now = new Date();
+        const end = inclusiveEnd
+          ? new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59)
+          : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0);
+        let start = null;
+        let identifier = 'custom';
+        let displayName = '';
+
+        const daysMatch = typeof mode === 'string' && mode.match(/^rolling-days:(\d+)$/);
+        const monthsMatch = typeof mode === 'string' && mode.match(/^rolling-months:(\d+)$/);
+
+        if (daysMatch) {
+          const n = Math.min(730, Math.max(1, Number(daysMatch[1])));
+          // Inclusive of today: N calendar days starts at midnight (N - 1) days ago.
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (n - 1), 0, 0, 0);
+          displayName = `Last ${n} ${n === 1 ? 'Day' : 'Days'}`;
+        } else if (monthsMatch) {
+          const n = Math.min(24, Math.max(1, Number(monthsMatch[1])));
+          start = clampMonthsAgo(now, n);
+          displayName = `Last ${n} ${n === 1 ? 'Month' : 'Months'}`;
+        } else if (mode === 'today') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+          identifier = 'today';
+          displayName = 'Today';
+        } else if (mode === 'last-7d') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0);
+          displayName = 'Last 7 Days';
+        } else if (mode === 'last-30d') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29, 0, 0, 0);
+          displayName = 'Last 30 Days';
+        } else if (mode === 'last-90d') {
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 89, 0, 0, 0);
+          displayName = 'Last 90 Days';
+        } else if (mode === 'last-6m') {
+          start = clampMonthsAgo(now, 6);
+          displayName = 'Last 6 Months';
+        } else if (mode === 'this-month') {
+          start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+          identifier = 'this month';
+          displayName = 'This Month';
+        } else if (mode === 'last-month') {
+          start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
+          const lastMonthEnd = inclusiveEnd
+            ? new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59)
+            : new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+          return { start, end: lastMonthEnd, identifier: 'last month', displayName: 'Last Month' };
+        } else {
+          return null;
+        }
+
+        return { start, end, identifier, displayName };
+      };
+
+      const isAppointmentsReq =
+        request?.viewType === 'appointments' ||
+        (!leadsDataSvc && Boolean(appointmentFiltersSvc));
+
+      if (isAppointmentsReq && !setStageExclusions) {
+        if (!appointmentFiltersSvc) {
+          return { status: 'unavailable', detail: 'Open Appointments to use appointment filter presets.' };
+        }
+
+        const APPT_DATE_MAP = {
+          'appt-today': 'Today',
+          'appt-yesterday': 'Yesterday',
+          'appt-tomorrow': 'Tomorrow',
+          'appt-last-week': 'Last Week',
+          'appt-this-week': 'This Week',
+          'appt-next-week': 'Next Week'
+        };
+        const VALID_APPT_DATE_TYPES = new Set([
+          'Today',
+          'Yesterday',
+          'Tomorrow',
+          'Last Week',
+          'This Week',
+          'Next Week',
+          'Custom'
+        ]);
+
+        if (getPipelineFilters) {
+          const rawItems = Array.isArray(appointmentFiltersSvc.selectedFilters?.items)
+            ? appointmentFiltersSvc.selectedFilters.items
+            : [];
+          const appointmentItems = [];
+          const activeFilters = [];
+          for (const cat of rawItems) {
+            const keyValue = typeof cat?.keyValue === 'string' ? cat.keyValue.trim() : '';
+            if (!keyValue || !Array.isArray(cat.options)) continue;
+            const selectedOpts = cat.options
+              .filter((opt) => opt && opt.isSelected !== false)
+              .map((opt) => ({
+                displayName: typeof opt.displayName === 'string' ? opt.displayName : '',
+                value: opt.value,
+                isSelected: true
+              }));
+            if (selectedOpts.length > 0) {
+              appointmentItems.push({ keyValue, options: selectedOpts });
+              activeFilters.push(`appt:${keyValue}`);
+            }
+          }
+
+          const drp = appointmentFiltersSvc.dateRangeProvider;
+          let appointmentDate = null;
+          if (drp) {
+            const rawType = typeof drp.selectedDateTypeValue === 'string' ? drp.selectedDateTypeValue : 'Today';
+            const startIso = drp.startDateValue ? new Date(drp.startDateValue).toISOString() : null;
+            const endIso = drp.endDateValue ? new Date(drp.endDateValue).toISOString() : null;
+            const formatted =
+              typeof drp.getSelectedDateFormatted === 'function' ? drp.getSelectedDateFormatted() || '' : '';
+            appointmentDate = {
+              type: VALID_APPT_DATE_TYPES.has(rawType) ? rawType : 'Custom',
+              startDate: startIso,
+              endDate: endIso,
+              formatted: typeof formatted === 'string' ? formatted : ''
+            };
+            activeFilters.push('appointmentDate');
+          }
+
+          return {
+            status: 'ready',
+            viewType: 'appointments',
+            filters: {
+              appointmentItems,
+              ...(appointmentDate ? { appointmentDate } : {})
+            },
+            activeFilters,
+            excludedStages: []
+          };
+        }
+
+        if (applyPipelineFilters) {
+          const f = request?.filters && typeof request.filters === 'object' ? request.filters : {};
+          const hasModernApptData = Array.isArray(f.appointmentItems) || Boolean(f.appointmentDate);
+          const LEGACY_APPT_KEYS = [
+            'appointmentType',
+            'appointmentStatus',
+            'appointmentConfirmationStatus',
+            'sources',
+            'users',
+            'stores',
+            'teams',
+            'tags',
+            'makes',
+            'models',
+            'years',
+            'vehicleStatuses'
+          ];
+          const hasLegacyApptKeys = LEGACY_APPT_KEYS.some((k) => {
+            const v = f[k];
+            return Array.isArray(v) ? v.length > 0 : Boolean(v);
+          });
+          if (!hasModernApptData && hasLegacyApptKeys) {
+            return {
+              status: 'unavailable',
+              detail: 'This appointment preset uses an older format — please re-save it from Appointments.'
+            };
+          }
+
+          if (typeof appointmentFiltersSvc.filtersClient?.saveFilters !== 'function') {
+            return { status: 'unavailable', detail: 'Appointments filter save API unavailable.' };
+          }
+
+          const drp = appointmentFiltersSvc.dateRangeProvider;
+          const mappedRolling = APPT_DATE_MAP[request?.rollingDate];
+          const dynamicRolling = computeRollingDateRange(request?.rollingDate, { inclusiveEnd: true });
+          const wantsDateUpdate = Boolean(drp && request?.rollingDate !== 'clear');
+          let plannedDateAction = null;
+          if (wantsDateUpdate) {
+            if (mappedRolling) {
+              if (typeof drp.setDateSelected !== 'function') {
+                return { status: 'unavailable', detail: 'Appointments date picker API unavailable.' };
+              }
+              plannedDateAction = () => drp.setDateSelected(mappedRolling);
+            } else if (dynamicRolling) {
+              if (typeof drp.setCustomDates !== 'function' || typeof drp.sendUpdateEvent !== 'function') {
+                return { status: 'unavailable', detail: 'Appointments custom date API unavailable.' };
+              }
+              plannedDateAction = () => {
+                drp.setCustomDates([dynamicRolling.start, dynamicRolling.end]);
+                drp.sendUpdateEvent();
+                drp.setDatePickerListVisibility?.(false);
+              };
+            } else if (f.appointmentDate && typeof f.appointmentDate === 'object') {
+              const savedType = f.appointmentDate.type;
+              if (savedType && savedType !== 'Custom' && VALID_APPT_DATE_TYPES.has(savedType)) {
+                if (typeof drp.setDateSelected !== 'function') {
+                  return { status: 'unavailable', detail: 'Appointments date picker API unavailable.' };
+                }
+                plannedDateAction = () => drp.setDateSelected(savedType);
+              } else if (f.appointmentDate.startDate && f.appointmentDate.endDate) {
+                const s = new Date(f.appointmentDate.startDate);
+                const e = new Date(f.appointmentDate.endDate);
+                if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime())) {
+                  if (typeof drp.setCustomDates !== 'function' || typeof drp.sendUpdateEvent !== 'function') {
+                    return { status: 'unavailable', detail: 'Appointments custom date API unavailable.' };
+                  }
+                  plannedDateAction = () => {
+                    drp.setCustomDates([s, e]);
+                    drp.sendUpdateEvent();
+                    drp.setDatePickerListVisibility?.(false);
+                  };
+                }
+              }
+            }
+          }
+
+          const awaitMaybeObs = (val) => {
+            if (val && typeof val.subscribe === 'function') {
+              return new Promise((resolve, reject) => {
+                let settled = false;
+                let sub;
+                sub = val.subscribe({
+                  next: (v) => {
+                    if (settled) return;
+                    settled = true;
+                    sub?.unsubscribe?.();
+                    resolve(v);
+                  },
+                  error: (err) => {
+                    if (settled) return;
+                    settled = true;
+                    reject(err);
+                  },
+                  complete: () => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(undefined);
+                  }
+                });
+                if (settled) sub?.unsubscribe?.();
+              });
+            }
+            return Promise.resolve(val);
+          };
+
+          const rawItems = Array.isArray(f.appointmentItems) ? f.appointmentItems : [];
+          const cleanItems = rawItems
+            .filter((cat) => cat && typeof cat.keyValue === 'string' && Array.isArray(cat.options))
+            .map((cat) => ({
+              keyValue: cat.keyValue,
+              options: cat.options
+                .filter((opt) => opt && typeof opt === 'object')
+                .map((opt) => ({
+                  displayName: typeof opt.displayName === 'string' ? opt.displayName : '',
+                  value: opt.value,
+                  isSelected: true,
+                  totalCount: null
+                }))
+            }))
+            .filter((cat) => cat.options.length > 0);
+
+          const prevItems = (
+            Array.isArray(appointmentFiltersSvc.selectedFilters?.items)
+              ? appointmentFiltersSvc.selectedFilters.items
+              : []
+          )
+            .filter((cat) => cat && typeof cat.keyValue === 'string' && Array.isArray(cat.options))
+            .map((cat) => ({
+              keyValue: cat.keyValue,
+              options: cat.options
+                .filter((opt) => opt && opt.isSelected !== false)
+                .map((opt) => ({
+                  displayName: typeof opt.displayName === 'string' ? opt.displayName : '',
+                  value: opt.value,
+                  isSelected: true,
+                  totalCount: null
+                }))
+            }))
+            .filter((cat) => cat.options.length > 0);
+
+          try {
+            appointmentFiltersSvc.clearFilters();
+            await awaitMaybeObs(appointmentFiltersSvc.filtersClient.saveFilters(cleanItems));
+            if (cleanItems.length > 0) {
+              await awaitMaybeObs(appointmentFiltersSvc.loadSavedFilters());
+            }
+            appointmentFiltersSvc.appliedFiltersChangedSubject?.next?.();
+          } catch {
+            try {
+              appointmentFiltersSvc.clearFilters();
+              await awaitMaybeObs(appointmentFiltersSvc.filtersClient.saveFilters(prevItems));
+              if (prevItems.length > 0) {
+                await awaitMaybeObs(appointmentFiltersSvc.loadSavedFilters());
+              }
+              appointmentFiltersSvc.appliedFiltersChangedSubject?.next?.();
+            } catch {
+              // ignore restore error
+            }
+            return { status: 'failed', detail: 'Could not apply appointment filters.' };
+          }
+
+          if (plannedDateAction) {
+            plannedDateAction();
+          }
+
+          return { status: 'ready', viewType: 'appointments', appliedCount: cleanItems.length };
+        }
+      }
+
+      const pipelineStore = leadsDataSvc?.store || ngrxStore;
+
+      if (setStageExclusions && !leadsDataSvc) {
+        return { status: 'unavailable', detail: 'Open the Leads Smart List to use stage filters.' };
+      }
+      if (!pipelineStore) {
+        return { status: 'unavailable', detail: 'Open Leads or Appointments to use filter presets.' };
+      }
 
       const installStageFilterHook = (svc, excl) => {
         const excludedStages = normalizeExcludedStages(excl);
@@ -518,50 +839,13 @@ export async function executeDriveCentricRequest(request) {
       const buildRollingDateFilter = (mode) => {
         if (!mode || mode === 'keep') return null;
         if (mode === 'clear') return undefined;
-        const now = new Date();
-        const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0);
-        let start;
-        let identifier = 'custom';
-        let displayName = '';
-
-        if (mode === 'today') {
-          start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-          identifier = 'today';
-          displayName = 'Today';
-        } else if (mode === 'last-7d') {
-          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7, 0, 0, 0);
-          displayName = 'Last 7 Days';
-        } else if (mode === 'last-30d') {
-          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 30, 0, 0, 0);
-          displayName = 'Last 30 Days';
-        } else if (mode === 'last-90d') {
-          start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 90, 0, 0, 0);
-          displayName = 'Last 90 Days';
-        } else if (mode === 'last-6m') {
-          start = new Date(now.getFullYear(), now.getMonth() - 6, now.getDate(), 0, 0, 0);
-          displayName = 'Last 6 Months';
-        } else if (mode === 'this-month') {
-          start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-          identifier = 'this month';
-          displayName = 'This Month';
-        } else if (mode === 'last-month') {
-          start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
-          const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-          return {
-            dateFrom: formatLocalIsoOffset(start),
-            dateTo: formatLocalIsoOffset(lastMonthEnd),
-            identifier: 'last month',
-            displayName: 'Last Month'
-          };
-        } else {
-          return null;
-        }
-
+        const range = computeRollingDateRange(mode, { inclusiveEnd: false });
+        if (!range) return null;
         return {
-          dateFrom: formatLocalIsoOffset(start),
-          dateTo: formatLocalIsoOffset(end),
-          identifier,
-          displayName
+          dateFrom: formatLocalIsoOffset(range.start),
+          dateTo: formatLocalIsoOffset(range.end),
+          identifier: range.identifier,
+          displayName: range.displayName
         };
       };
 
@@ -1173,16 +1457,28 @@ export async function executeDriveCentricRequest(request) {
             const filtersVal = activeSvc.appointmentFiltersService?.appliedFilters;
             const startDate = toDateOrUndefined(rangeVal?.startDate);
             const endDate = toDateOrUndefined(rangeVal?.endDate);
-            return firstObservableValue(
-              activeSvc.appointmentsService.getAppointments(
+            const bypassSym = Symbol.for('dcLeadDeeplinkBypassPagerOnceV1');
+            const exportBatchSym = Symbol.for('dcLeadDeeplinkExportBatchOnceV1');
+            let apptObs;
+            if (sampleOnly) {
+              window[bypassSym] = true;
+            } else {
+              window[exportBatchSym] = true;
+            }
+            try {
+              apptObs = activeSvc.appointmentsService.getAppointments(
                 sizeToUse,
                 page,
                 sortVal,
                 filtersVal,
                 startDate,
                 endDate
-              )
-            );
+              );
+            } finally {
+              window[bypassSym] = false;
+              window[exportBatchSym] = false;
+            }
+            return firstObservableValue(apptObs);
           }
           let obs;
           if (typeof originalPageSize === 'number') {

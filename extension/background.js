@@ -17,6 +17,10 @@ export const DEFAULT_SETTINGS = {
   modalBehavior: 'auto-close',
   // Unpacked dev installs only: check GitHub Releases for newer versions.
   checkForUpdates: true,
+  // Optional DriveCentric UI tools (all disabled by default on fresh install; persist via chrome.storage.sync).
+  enableExport: false,
+  enableStageFilter: false,
+  enableFilterPresets: false,
   // Managed-only policy: disable Smart List CSV export when true.
   disableExport: false,
   // Managed-only policy: disable saved filter presets & stage filtering when true.
@@ -117,9 +121,103 @@ async function getManagedPolicy() {
   }
 }
 
+let settingsSaveQueue = Promise.resolve();
+
+async function readStoredUserSettings() {
+  let syncFlags = null;
+  let localSettings = null;
+  try {
+    if (chrome.storage?.sync?.get) {
+      const res = await chrome.storage.sync.get(['dcFeatureFlags', 'dcSettings']);
+      if (res?.dcFeatureFlags && typeof res.dcFeatureFlags === 'object') {
+        syncFlags = res.dcFeatureFlags;
+      } else if (res?.dcSettings && typeof res.dcSettings === 'object') {
+        syncFlags = {
+          enableExport: Boolean(res.dcSettings.enableExport),
+          enableStageFilter: Boolean(res.dcSettings.enableStageFilter),
+          enableFilterPresets: Boolean(res.dcSettings.enableFilterPresets),
+          updatedAt: Number(res.dcSettings.updatedAt || 0)
+        };
+      }
+    }
+  } catch {
+    // fallback to local
+  }
+  try {
+    if (chrome.storage?.local?.get) {
+      const res = await chrome.storage.local.get('dcSettings');
+      if (res?.dcSettings && typeof res.dcSettings === 'object') {
+        localSettings = res.dcSettings;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const merged = { ...(localSettings || {}) };
+  if (syncFlags) {
+    const syncTs = Number(syncFlags.updatedAt || 0);
+    const localTs = Number(localSettings?.updatedAt || 0);
+    if (!localSettings || syncTs > localTs) {
+      if (typeof syncFlags.enableExport === 'boolean') merged.enableExport = syncFlags.enableExport;
+      if (typeof syncFlags.enableStageFilter === 'boolean') merged.enableStageFilter = syncFlags.enableStageFilter;
+      if (typeof syncFlags.enableFilterPresets === 'boolean') {
+        merged.enableFilterPresets = syncFlags.enableFilterPresets;
+      }
+      if (syncTs > 0) merged.updatedAt = syncTs;
+    } else if (localTs > syncTs) {
+      // Local has a newer unsynced write; retry syncing just the feature flags.
+      try {
+        await chrome.storage?.sync?.set?.({
+          dcFeatureFlags: {
+            enableExport: Boolean(localSettings.enableExport),
+            enableStageFilter: Boolean(localSettings.enableStageFilter),
+            enableFilterPresets: Boolean(localSettings.enableFilterPresets),
+            updatedAt: localTs
+          }
+        });
+      } catch {
+        // ignore sync quota/offline errors
+      }
+    }
+  } else if (localSettings) {
+    try {
+      await chrome.storage?.sync?.set?.({
+        dcFeatureFlags: {
+          enableExport: Boolean(localSettings.enableExport),
+          enableStageFilter: Boolean(localSettings.enableStageFilter),
+          enableFilterPresets: Boolean(localSettings.enableFilterPresets),
+          updatedAt: Number(localSettings.updatedAt || Date.now())
+        }
+      });
+    } catch {
+      // ignore sync quota/offline errors
+    }
+  }
+  return merged;
+}
+
+async function writeStoredUserSettings(nextSettings) {
+  const updatedAt = Date.now();
+  const stamped = { ...nextSettings, updatedAt };
+  await chrome.storage.local.set({ dcSettings: stamped });
+  try {
+    await chrome.storage?.sync?.set?.({
+      dcFeatureFlags: {
+        enableExport: Boolean(stamped.enableExport),
+        enableStageFilter: Boolean(stamped.enableStageFilter),
+        enableFilterPresets: Boolean(stamped.enableFilterPresets),
+        updatedAt
+      }
+    });
+  } catch {
+    // ignore sync quota/offline errors; local updatedAt takes precedence on next read
+  }
+}
+
 async function getEffectiveSettings() {
-  const [{ dcSettings = {} }, managed] = await Promise.all([
-    chrome.storage.local.get('dcSettings'),
+  const [dcSettings, managed] = await Promise.all([
+    readStoredUserSettings(),
     getManagedPolicy()
   ]);
 
@@ -148,10 +246,19 @@ async function getEffectiveSettings() {
   if (typeof managed.disableExport === 'boolean') {
     settings.disableExport = managed.disableExport;
     lockedKeys.push('disableExport');
+    if (managed.disableExport) {
+      settings.enableExport = false;
+      lockedKeys.push('enableExport');
+    }
   }
   if (typeof managed.disableFilterPresets === 'boolean') {
     settings.disableFilterPresets = managed.disableFilterPresets;
     lockedKeys.push('disableFilterPresets');
+    if (managed.disableFilterPresets) {
+      settings.enableFilterPresets = false;
+      settings.enableStageFilter = false;
+      lockedKeys.push('enableFilterPresets', 'enableStageFilter');
+    }
   }
   if (Array.isArray(managed.allowedLinkOrigins)) {
     settings.allowedLinkOrigins = managed.allowedLinkOrigins
@@ -1107,7 +1214,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  // Tier 2: DriveCentric top-frame Smart List export & active-field scan only.
+  // Tier 2: DriveCentric top-frame feature flag read, Smart List export & active-field scan only.
+  if (message.type === 'DC_GET_FEATURE_FLAGS') {
+    if (!isDriveCentricTopFrameSender(sender)) {
+      sendResponse({ ok: false, error: 'Feature flags are only allowed from a DriveCentric top-level tab.' });
+      return false;
+    }
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      return {
+        ok: true,
+        enableExport: Boolean(settings.enableExport && !settings.disableExport),
+        enableStageFilter: Boolean(settings.enableStageFilter && !settings.disableFilterPresets),
+        enableFilterPresets: Boolean(settings.enableFilterPresets && !settings.disableFilterPresets)
+      };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   if (message.type === 'DC_EXPORT_ALL_PAGE_LEADS') {
     if (!isDriveCentricTopFrameSender(sender)) {
       sendResponse({ ok: false, error: 'Export is only allowed from a DriveCentric top-level tab.' });
@@ -1117,6 +1243,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { settings } = await getEffectiveSettings();
       if (settings.disableExport) {
         return { ok: false, error: 'Smart List export is disabled by your organization.' };
+      }
+      if (!settings.enableExport) {
+        return { ok: false, error: 'Smart List export is disabled in extension Tools.' };
       }
       return handleListVisibleLeads(
         sender.tab.id,
@@ -1138,6 +1267,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { settings } = await getEffectiveSettings();
       if (settings.disableExport) {
         return { ok: false, error: 'Smart List export is disabled by your organization.' };
+      }
+      if (!settings.enableExport) {
+        return { ok: false, error: 'Smart List export is disabled in extension Tools.' };
       }
       const results = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id, frameIds: [0] },
@@ -1173,6 +1305,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'last-6m',
     'this-month',
     'last-month',
+    'appt-today',
+    'appt-yesterday',
+    'appt-tomorrow',
+    'appt-last-week',
+    'appt-this-week',
+    'appt-next-week',
     'clear'
   ]);
   const ALLOWED_FILTER_ARRAY_KEYS = [
@@ -1190,6 +1328,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'appointmentType',
     'appointmentStatus'
   ];
+
+  const sanitizeRollingDate = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (ALLOWED_ROLLING_DATES.has(trimmed)) return trimmed;
+    const daysMatch = trimmed.match(/^rolling-days:(\d{1,3})$/);
+    if (daysMatch) {
+      const n = Number(daysMatch[1]);
+      if (n >= 1 && n <= 730) return `rolling-days:${n}`;
+    }
+    const monthsMatch = trimmed.match(/^rolling-months:(\d{1,2})$/);
+    if (monthsMatch) {
+      const n = Number(monthsMatch[1]);
+      if (n >= 1 && n <= 24) return `rolling-months:${n}`;
+    }
+    return null;
+  };
 
   const sanitizeExcludedStages = (raw) =>
     Array.isArray(raw)
@@ -1231,6 +1386,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (raw.appointmentConfirmationStatus !== undefined && raw.appointmentConfirmationStatus !== null) {
       clean.appointmentConfirmationStatus = raw.appointmentConfirmationStatus;
     }
+    if (Array.isArray(raw.appointmentItems)) {
+      clean.appointmentItems = raw.appointmentItems
+        .slice(0, 32)
+        .filter((cat) => cat && typeof cat.keyValue === 'string' && Array.isArray(cat.options))
+        .map((cat) => ({
+          keyValue: cat.keyValue.slice(0, 64),
+          options: cat.options
+            .slice(0, 250)
+            .filter((opt) => opt && typeof opt === 'object')
+            .map((opt) => {
+              const rawVal = opt.value;
+              const safeVal =
+                rawVal === null || typeof rawVal === 'boolean'
+                  ? rawVal
+                  : typeof rawVal === 'number' && Number.isFinite(rawVal)
+                    ? rawVal
+                    : typeof rawVal === 'string'
+                      ? rawVal.slice(0, 128)
+                      : null;
+              return {
+                displayName: typeof opt.displayName === 'string' ? opt.displayName.slice(0, 128) : '',
+                value: safeVal,
+                isSelected: true
+              };
+            })
+        }))
+        .filter((cat) => cat.options.length > 0);
+    }
+    if (raw.appointmentDate && typeof raw.appointmentDate === 'object') {
+      clean.appointmentDate = {
+        type: typeof raw.appointmentDate.type === 'string' ? raw.appointmentDate.type.slice(0, 32) : 'Today',
+        startDate: typeof raw.appointmentDate.startDate === 'string' ? raw.appointmentDate.startDate.slice(0, 64) : null,
+        endDate: typeof raw.appointmentDate.endDate === 'string' ? raw.appointmentDate.endDate.slice(0, 64) : null,
+        formatted: typeof raw.appointmentDate.formatted === 'string' ? raw.appointmentDate.formatted.slice(0, 96) : ''
+      };
+    }
     return clean;
   };
 
@@ -1244,11 +1435,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (settings.disableFilterPresets) {
         return { ok: false, error: 'Filter presets are disabled by your organization.' };
       }
+      if (!settings.enableFilterPresets) {
+        return { ok: false, error: 'Filter presets are disabled in extension Tools.' };
+      }
       const results = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id, frameIds: [0] },
         world: 'MAIN',
         func: executeDriveCentricRequest,
-        args: [{ action: 'get-pipeline-filters' }]
+        args: [
+          {
+            action: 'get-pipeline-filters',
+            viewType: message.viewType === 'appointments' ? 'appointments' : 'leads'
+          }
+        ]
       });
       const result = results?.[0]?.result;
       if (!result || result.status !== 'ready') {
@@ -1268,11 +1467,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     (async () => {
       const { settings } = await getEffectiveSettings();
-      if (settings.disableFilterPresets) {
-        return { ok: false, error: 'Stage filters are disabled by your organization.' };
-      }
       const excludedStages = sanitizeExcludedStages(message.excludedStages);
       const stageExclusions = sanitizeLegacyExclusions(message.stageExclusions);
+      const hasAnyStage =
+        (Array.isArray(excludedStages) && excludedStages.length > 0) ||
+        Boolean(stageExclusions && (stageExclusions.dead || stageExclusions.delivered || stageExclusions.snoozed));
+      // Always allow empty-exclusion cleanup ([]) so disabling Stage Filter or managed policy can tear down active hooks.
+      if (settings.disableFilterPresets && hasAnyStage) {
+        return { ok: false, error: 'Stage filters are disabled by your organization.' };
+      }
+      if (!settings.enableStageFilter && hasAnyStage) {
+        return { ok: false, error: 'Stage filter is disabled in extension Tools.' };
+      }
       const results = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id, frameIds: [0] },
         world: 'MAIN',
@@ -1280,6 +1486,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         args: [
           {
             action: 'set-stage-exclusions',
+            viewType: message.viewType === 'appointments' ? 'appointments' : 'leads',
             excludedStages,
             stageExclusions,
             refresh: message.refresh !== false
@@ -1307,16 +1514,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (settings.disableFilterPresets) {
         return { ok: false, error: 'Filter presets are disabled by your organization.' };
       }
+      if (!settings.enableFilterPresets) {
+        return { ok: false, error: 'Filter presets are disabled in extension Tools.' };
+      }
       const excludedStages =
-        message.excludedStages !== undefined ? sanitizeExcludedStages(message.excludedStages) : undefined;
+        settings.enableStageFilter && message.excludedStages !== undefined
+          ? sanitizeExcludedStages(message.excludedStages)
+          : undefined;
       const stageExclusions =
-        message.stageExclusions !== undefined
+        settings.enableStageFilter && message.stageExclusions !== undefined
           ? sanitizeLegacyExclusions(message.stageExclusions)
           : undefined;
-      const rollingDate =
-        typeof message.rollingDate === 'string' && ALLOWED_ROLLING_DATES.has(message.rollingDate)
-          ? message.rollingDate
-          : null;
+      const rollingDate = sanitizeRollingDate(message.rollingDate);
       const filters = sanitizePipelineFiltersPayload(message.filters);
       const results = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id, frameIds: [0] },
@@ -1325,6 +1534,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         args: [
           {
             action: 'apply-pipeline-filters',
+            viewType: message.viewType === 'appointments' ? 'appointments' : 'leads',
             filters,
             rollingDate,
             dateOnly: Boolean(message.dateOnly),
@@ -1430,7 +1640,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DC_SAVE_SETTINGS') {
-    (async () => {
+    const runSave = async () => {
       const { settings: current, lockedKeys } = await getEffectiveSettings();
       const locked = new Set(lockedKeys);
       const incoming = message.settings || {};
@@ -1439,22 +1649,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ? current.fallbackUrl
         : typeof incoming.fallbackUrl === 'string'
           ? incoming.fallbackUrl.trim()
-          : '';
+          : current.fallbackUrl;
       const crmStoreId = locked.has('crmStoreId')
         ? current.crmStoreId
         : typeof incoming.crmStoreId === 'string'
           ? incoming.crmStoreId.trim()
-          : '';
+          : current.crmStoreId;
       const modalBehavior = locked.has('modalBehavior')
         ? current.modalBehavior
         : ['auto-close', 'stack', 'block'].includes(incoming.modalBehavior)
           ? incoming.modalBehavior
-          : DEFAULT_SETTINGS.modalBehavior;
+          : current.modalBehavior || DEFAULT_SETTINGS.modalBehavior;
       const checkForUpdates = locked.has('checkForUpdates')
         ? current.checkForUpdates
         : typeof incoming.checkForUpdates === 'boolean'
           ? incoming.checkForUpdates
           : current.checkForUpdates;
+      const enableExport = locked.has('enableExport')
+        ? current.enableExport
+        : typeof incoming.enableExport === 'boolean'
+          ? incoming.enableExport
+          : current.enableExport;
+      const enableStageFilter = locked.has('enableStageFilter')
+        ? current.enableStageFilter
+        : typeof incoming.enableStageFilter === 'boolean'
+          ? incoming.enableStageFilter
+          : current.enableStageFilter;
+      const enableFilterPresets = locked.has('enableFilterPresets')
+        ? current.enableFilterPresets
+        : typeof incoming.enableFilterPresets === 'boolean'
+          ? incoming.enableFilterPresets
+          : current.enableFilterPresets;
 
       if (fallbackUrl && !isDriveCentricUrl(fallbackUrl)) {
         return {
@@ -1470,14 +1695,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         };
       }
 
-      await chrome.storage.local.set({
-        dcSettings: {
-          ...DEFAULT_SETTINGS,
-          fallbackUrl,
-          crmStoreId: crmStoreId ? normalizeUuid(crmStoreId) : '',
-          modalBehavior,
-          checkForUpdates
-        }
+      await writeStoredUserSettings({
+        ...DEFAULT_SETTINGS,
+        fallbackUrl,
+        crmStoreId: crmStoreId ? normalizeUuid(crmStoreId) : '',
+        modalBehavior,
+        checkForUpdates,
+        enableExport,
+        enableStageFilter,
+        enableFilterPresets
       });
 
       if (!checkForUpdates) {
@@ -1486,7 +1712,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       return { ok: true };
-    })()
+    };
+
+    const nextOp = settingsSaveQueue.then(runSave, runSave);
+    settingsSaveQueue = nextOp.catch(() => {});
+    nextOp
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

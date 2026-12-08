@@ -140,6 +140,29 @@
           </button>
           <div id="tools-disclosure-panel" class="disclosure-panel" inert>
             <div class="disclosure-inner">
+              <div class="tool-toggles" aria-label="DriveCentric in-page features">
+                <label class="toggle-row" for="toggle-export">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Smart List Export</span>
+                    <span class="toggle-hint">Show Export CSV on Leads &amp; Appointments</span>
+                  </span>
+                  <input id="toggle-export" class="switch-input" type="checkbox" role="switch" />
+                </label>
+                <label class="toggle-row" for="toggle-stage-filter">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Stage Filter</span>
+                    <span class="toggle-hint">Add Stage filter chip on Leads</span>
+                  </span>
+                  <input id="toggle-stage-filter" class="switch-input" type="checkbox" role="switch" />
+                </label>
+                <label class="toggle-row" for="toggle-filter-presets">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Filter Presets</span>
+                    <span class="toggle-hint">Show Presets menu on Leads &amp; Appointments</span>
+                  </span>
+                  <input id="toggle-filter-presets" class="switch-input" type="checkbox" role="switch" />
+                </label>
+              </div>
               <div class="tool-actions">
                 <button id="export-leads-btn" class="action-row" type="button">
                   <span>Export visible lead IDs</span>

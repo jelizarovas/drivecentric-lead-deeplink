@@ -33,6 +33,9 @@ const tabsList = document.getElementById('tabs-list');
 
 const toolsDisclosureBtn = document.getElementById('tools-disclosure-btn');
 const toolsDisclosurePanel = document.getElementById('tools-disclosure-panel');
+const toggleExportEl = document.getElementById('toggle-export');
+const toggleStageFilterEl = document.getElementById('toggle-stage-filter');
+const toggleFilterPresetsEl = document.getElementById('toggle-filter-presets');
 const exportLeadsBtn = document.getElementById('export-leads-btn');
 const inspectLeadBtn = document.getElementById('inspect-lead-btn');
 const listStoresBtn = document.getElementById('list-stores-btn');
@@ -360,6 +363,21 @@ async function refreshStatus() {
     }
     if (exportLeadsBtn) {
       exportLeadsBtn.hidden = Boolean(settings?.disableExport);
+    }
+    if (toggleExportEl) {
+      toggleExportEl.checked = Boolean(settings?.enableExport && !settings?.disableExport);
+      toggleExportEl.disabled = locked.has('enableExport') || Boolean(settings?.disableExport);
+      toggleExportEl.closest('.toggle-row')?.classList.toggle('is-locked', toggleExportEl.disabled);
+    }
+    if (toggleStageFilterEl) {
+      toggleStageFilterEl.checked = Boolean(settings?.enableStageFilter && !settings?.disableFilterPresets);
+      toggleStageFilterEl.disabled = locked.has('enableStageFilter') || Boolean(settings?.disableFilterPresets);
+      toggleStageFilterEl.closest('.toggle-row')?.classList.toggle('is-locked', toggleStageFilterEl.disabled);
+    }
+    if (toggleFilterPresetsEl) {
+      toggleFilterPresetsEl.checked = Boolean(settings?.enableFilterPresets && !settings?.disableFilterPresets);
+      toggleFilterPresetsEl.disabled = locked.has('enableFilterPresets') || Boolean(settings?.disableFilterPresets);
+      toggleFilterPresetsEl.closest('.toggle-row')?.classList.toggle('is-locked', toggleFilterPresetsEl.disabled);
     }
 
     renderDestination(res);
@@ -695,6 +713,38 @@ copyLauncherBtn.addEventListener('click', async () => {
     appendKeyValueLine(toolsOutput, 'Launcher URL', sample);
   }
 });
+
+const featureToggles = [
+  [toggleExportEl, 'enableExport', 'Smart List Export'],
+  [toggleStageFilterEl, 'enableStageFilter', 'Stage Filter'],
+  [toggleFilterPresetsEl, 'enableFilterPresets', 'Filter Presets']
+];
+
+for (const [el, key, label] of featureToggles) {
+  if (!el) continue;
+  el.addEventListener('change', async () => {
+    const nextVal = el.checked;
+    el.disabled = true;
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'DC_SAVE_SETTINGS',
+        settings: { [key]: nextVal }
+      });
+      if (res?.ok) {
+        toolsOutput.textContent = `${label} ${nextVal ? 'enabled' : 'disabled'}.`;
+        await refreshStatus();
+      } else {
+        el.checked = !nextVal;
+        el.disabled = false;
+        toolsOutput.textContent = res?.error || `Could not update ${label}.`;
+      }
+    } catch {
+      el.checked = !nextVal;
+      el.disabled = false;
+      toolsOutput.textContent = `Could not update ${label}.`;
+    }
+  });
+}
 
 settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
