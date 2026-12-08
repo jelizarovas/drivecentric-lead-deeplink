@@ -6,6 +6,7 @@
   const EXPORT_BTN_ID = 'dc-export-lead-ids-btn';
   const EXPORT_MENU_ID = 'dc-export-fields-menu';
   const STORAGE_KEY = 'dcExportFieldConfigV2';
+  const BRIDGE_VERSION = '0.1.6';
 
   const FIELD_CATALOG = [
     // Core
@@ -347,9 +348,14 @@
   const MODAL_STYLE_ID = 'dc-export-modal-styles';
 
   function ensureModalStyles() {
-    if (document.getElementById(MODAL_STYLE_ID)) return;
+    const existing = document.getElementById(MODAL_STYLE_ID);
+    if (existing) {
+      if (existing.dataset.dcBridgeVersion === BRIDGE_VERSION) return;
+      existing.remove();
+    }
     const style = document.createElement('style');
     style.id = MODAL_STYLE_ID;
+    style.dataset.dcBridgeVersion = BRIDGE_VERSION;
     style.textContent = `
       #${EXPORT_MENU_ID} {
         position: fixed;
@@ -360,7 +366,7 @@
         display: grid;
         place-items: center;
         padding: 20px;
-        font: 14px/1.45 system-ui, "Segoe UI", -apple-system, Roboto, sans-serif;
+        font: 14px/1.45 Roboto, 'Helvetica Neue', sans-serif;
         color: #f5f7ff;
       }
       #${EXPORT_MENU_ID} *, #${EXPORT_MENU_ID} *::before, #${EXPORT_MENU_ID} *::after {
@@ -392,19 +398,6 @@
         display: flex;
         align-items: center;
         gap: 8px;
-      }
-      .dc-em-pii-lock-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        padding: 4px 10px;
-        border-radius: 999px;
-        background: #78350f66;
-        border: 1px solid #b45309;
-        color: #fcd34d;
-        font-size: 11px;
-        font-weight: 700;
-        white-space: nowrap;
       }
       .dc-em-brand {
         display: flex;
@@ -644,8 +637,8 @@
       .dc-em-field-row:hover { background: #ffffff0e; }
       .dc-em-field-row.locked { opacity: 0.42; cursor: not-allowed; }
       .dc-em-field-key {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 11px;
+        font-family: inherit;
+        font-size: 12px;
         color: #8390ad;
         flex-shrink: 0;
       }
@@ -654,13 +647,12 @@
       .dc-em-footer {
         display: flex;
         align-items: center;
-        justify-content: space-between;
+        justify-content: flex-end;
         gap: 10px;
         padding: 12px 16px;
         border-top: 1px solid #ffffff14;
         flex-shrink: 0;
       }
-      .dc-em-footer-meta { font-size: 12px; color: #a6b0c8; }
       .dc-em-footer-actions { display: flex; align-items: center; gap: 6px; }
       .dc-em-ghost-btn {
         min-height: 40px;
@@ -748,11 +740,6 @@
     const headerRight = document.createElement('div');
     headerRight.className = 'dc-em-header-right';
 
-    const piiLockPill = document.createElement('span');
-    piiLockPill.className = 'dc-em-pii-lock-pill';
-    piiLockPill.textContent = '🔒 PII Locked';
-    piiLockPill.title = 'PII fields are permanently disabled and cannot be exported';
-
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'dc-em-icon-btn';
@@ -760,7 +747,7 @@
     closeBtn.setAttribute('aria-label', 'Close');
     closeBtn.addEventListener('click', () => cleanup());
 
-    headerRight.append(piiLockPill, closeBtn);
+    headerRight.append(closeBtn);
     header.append(brand, headerRight);
     modal.appendChild(header);
 
@@ -1178,14 +1165,11 @@
     function renderAll() {
       renderCatalogPane();
       renderSelectedPane();
-      updateFooterCount();
     }
 
     // Footer
     const footer = document.createElement('div');
     footer.className = 'dc-em-footer';
-    const countLabel = document.createElement('span');
-    countLabel.className = 'dc-em-footer-meta';
 
     const footerActions = document.createElement('div');
     footerActions.className = 'dc-em-footer-actions';
@@ -1209,11 +1193,6 @@
       handleExportClick(exportBtn);
     });
 
-    function updateFooterCount() {
-      const n = getActiveColumns().length;
-      countLabel.textContent = `${n} field${n === 1 ? '' : 's'} selected · saved`;
-    }
-
     const onEsc = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -1235,7 +1214,7 @@
     document.addEventListener('keydown', onEsc, true);
 
     footerActions.append(resetBtn, goBtn);
-    footer.append(countLabel, footerActions);
+    footer.append(footerActions);
     modal.append(footer);
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
@@ -1272,7 +1251,8 @@
     const refStyle = refEl ? window.getComputedStyle(refEl) : null;
     const bodyFont = window.getComputedStyle(document.body).fontFamily;
     const fontFamily = refStyle?.fontFamily || bodyFont || "Roboto, 'Helvetica Neue', sans-serif";
-    const fontSize = refStyle?.fontSize || '14px';
+    const parsedPx = Number.parseFloat(refStyle?.fontSize || '0');
+    const fontSize = Number.isFinite(parsedPx) && parsedPx >= 13 ? refStyle.fontSize : '14px';
     const fontWeight = refStyle?.fontWeight || '500';
     const letterSpacing = refStyle?.letterSpacing || 'normal';
     const color = refStyle?.color || 'var(--color-primary-text, #FCFCFC)';
@@ -1295,20 +1275,25 @@
   function ensureExportButton() {
     const existingGroup = document.getElementById(EXPORT_GROUP_ID);
     if (existingGroup) {
-      if (existingGroup.dataset.dcSyncedFont !== '1') {
-        const existingBtn = document.getElementById(EXPORT_BTN_ID);
-        const existingDrop = existingGroup.querySelector('button[aria-label="Configure export fields"]');
-        if (existingBtn && existingDrop && applyClearAllTypography(existingBtn, existingDrop)) {
-          existingGroup.dataset.dcSyncedFont = '1';
+      if (existingGroup.dataset.dcBridgeVersion !== BRIDGE_VERSION) {
+        existingGroup.remove();
+      } else {
+        if (existingGroup.dataset.dcSyncedPath !== location.pathname) {
+          const existingBtn = document.getElementById(EXPORT_BTN_ID);
+          const existingDrop = existingGroup.querySelector('button[aria-label="Configure export fields"]');
+          if (existingBtn && existingDrop && applyClearAllTypography(existingBtn, existingDrop)) {
+            existingGroup.dataset.dcSyncedPath = location.pathname;
+          }
         }
+        return;
       }
-      return;
     }
     const anchor = findLeadsHeaderAnchor();
     if (!anchor || !anchor.parentElement) return;
 
     const group = document.createElement('div');
     group.id = EXPORT_GROUP_ID;
+    group.dataset.dcBridgeVersion = BRIDGE_VERSION;
     Object.assign(group.style, {
       display: 'inline-flex',
       alignItems: 'center',
@@ -1359,7 +1344,7 @@
     });
 
     if (applyClearAllTypography(btn, dropBtn)) {
-      group.dataset.dcSyncedFont = '1';
+      group.dataset.dcSyncedPath = location.pathname;
     }
 
     group.addEventListener('mouseenter', () => {
