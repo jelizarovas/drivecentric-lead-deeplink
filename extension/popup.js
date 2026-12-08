@@ -560,7 +560,7 @@ exportLeadsBtn.addEventListener('click', async () => {
         const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
         a.download = `drivecentric-lead-ids-${ts}.csv`;
         a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
         btn.textContent = 'Downloaded';
         setTimeout(() => {
           btn.textContent = 'Download CSV';

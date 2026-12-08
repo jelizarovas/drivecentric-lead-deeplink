@@ -18,6 +18,7 @@ export async function executeDriveCentricRequest(request) {
   const listVisibleLeads = request?.action === 'list-visible-leads';
   const collectAllLeads = request?.action === 'collect-all-leads';
   const detectActiveFields = request?.action === 'detect-active-fields';
+  const exportPagesBatch = request?.action === 'export-pages-batch';
   if (
     !capture &&
     !open &&
@@ -25,7 +26,8 @@ export async function executeDriveCentricRequest(request) {
     !getStoreIdOnly &&
     !listVisibleLeads &&
     !collectAllLeads &&
-    !detectActiveFields
+    !detectActiveFields &&
+    !exportPagesBatch
   ) {
     return { status: 'invalid-request' };
   }
@@ -120,7 +122,7 @@ export async function executeDriveCentricRequest(request) {
       return { status: 'ready', activeStoreId };
     }
 
-    if (listVisibleLeads || collectAllLeads || detectActiveFields) {
+    if (listVisibleLeads || collectAllLeads || detectActiveFields || exportPagesBatch) {
       const rows = new Map();
 
       // Explicit allowlist of non-PII exportable keys (defense-in-depth over PII_KEYS).
@@ -414,8 +416,8 @@ export async function executeDriveCentricRequest(request) {
         for (const el of candidates) {
           if (el.children.length > 0) continue;
           const text = (el.textContent || '').trim();
-          const m = text.match(/^(\d{1,6})\s+(Leads?|Appointments?)$/i);
-          if (m) return Number(m[1]);
+          const m = text.match(/^([\d,]{1,9})\s+(Leads?|Appointments?)$/i);
+          if (m) return Number(m[1].replace(/,/g, ''));
         }
         return 0;
       };
@@ -557,14 +559,112 @@ export async function executeDriveCentricRequest(request) {
               )
             );
           }
-          return firstObservableValue(activeSvc.getData(page, originalSort));
+          let obs;
+          if (typeof originalPageSize === 'number') {
+            activeSvc.pageSize = sizeToUse;
+          }
+          try {
+            obs = activeSvc.getData(page, originalSort);
+          } finally {
+            if (typeof originalPageSize === 'number') {
+              activeSvc.pageSize = originalPageSize;
+            }
+          }
+          return firstObservableValue(obs);
         };
 
-        try {
-          if (!isApptsSvc && typeof originalPageSize === 'number') {
-            activeSvc.pageSize = effectiveBatchSize;
+        if (exportPagesBatch) {
+          const reqPages = Array.isArray(request?.pages)
+            ? request.pages.filter((p) => Number.isInteger(p) && p >= 0)
+            : [isApptsSvc ? 1 : originalPageNumber === 0 ? 0 : 1];
+          const requestedSize =
+            Number.isInteger(request?.pageSize) && request.pageSize > 0
+              ? request.pageSize
+              : effectiveBatchSize;
+          effectiveBatchSize = requestedSize;
+
+          const startPage = isApptsSvc ? 1 : originalPageNumber === 0 ? 0 : 1;
+          const keysToReturn =
+            requestedFields && requestedFields.length > 0 ? requestedFields : DEFAULT_EXPORT_KEYS;
+
+          const toCompactRow = (item) => {
+            const rec = extractLeadRecord(item);
+            if (!rec) return null;
+            const storeGuid = rec.storeGuid || activeStoreId;
+            const storeParam = storeGuid ? `?storeId=${encodeURIComponent(storeGuid)}` : '';
+            const cells = keysToReturn.map((key) => {
+              if (key === 'deeplink') return `drivecentric://lead/${rec.customerId}${storeParam}`;
+              if (key === 'customerId') return rec.customerId;
+              if (key === 'storeId' || key === 'storeGuid') return storeGuid;
+              return rec[key] ?? '';
+            });
+            return [rec.rowKey, rec.customerId, ...cells];
+          };
+
+          const fetchOne = async (page) => {
+            try {
+              const res = await fetchPage(page, effectiveBatchSize);
+              return { page, ok: true, res };
+            } catch (err) {
+              if (isApptsSvc && page === 1 && reqPages.length === 1) {
+                const fallbackSize =
+                  typeof originalPageSize === 'number' && originalPageSize > 0 ? originalPageSize : 30;
+                if (fallbackSize !== effectiveBatchSize) {
+                  effectiveBatchSize = fallbackSize;
+                  const res = await fetchPage(page, effectiveBatchSize);
+                  return { page, ok: true, res };
+                }
+              }
+              return {
+                page,
+                ok: false,
+                status: err?.status || 0,
+                error: err?.message || String(err)
+              };
+            }
+          };
+
+          const settled = await Promise.all(reqPages.map((p) => fetchOne(p)));
+          const compactRows = [];
+          const pageCounts = {};
+          const failedPages = [];
+          let rateLimited = false;
+          let resolvedTargetTotal = targetTotal;
+
+          for (const outcome of settled) {
+            if (!outcome.ok) {
+              failedPages.push({ page: outcome.page, status: outcome.status, error: outcome.error });
+              if (outcome.status === 429 || outcome.status === 503) rateLimited = true;
+              continue;
+            }
+            const res = outcome.res;
+            if (!resolvedTargetTotal) {
+              const apiTotal = Number(res?.totalCount ?? res?.total ?? 0);
+              if (apiTotal > 0) resolvedTargetTotal = apiTotal;
+            }
+            const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+            pageCounts[outcome.page] = items.length;
+            for (const item of items) {
+              const row = toCompactRow(item);
+              if (row) compactRows.push(row);
+            }
           }
 
+          return {
+            status: 'ready',
+            method: isApptsSvc ? 'angular-appointments' : 'angular-service',
+            activeStoreId,
+            targetTotal: resolvedTargetTotal,
+            effectiveBatchSize,
+            startPage,
+            pageCounts,
+            failedPages,
+            rateLimited,
+            rows: compactRows
+          };
+        }
+
+        try {
           let emptyOrDuplicateStreak = 0;
           const startPage = isApptsSvc ? 1 : originalPageNumber === 0 ? 0 : 1;
 
@@ -652,6 +752,15 @@ export async function executeDriveCentricRequest(request) {
           }
         }
       };
+
+      if (exportPagesBatch) {
+        const batchResult = await collectViaAngularSmartListService(false);
+        if (batchResult) return batchResult;
+        return {
+          status: 'unavailable',
+          detail: 'Smart List Angular service not found on this view.'
+        };
+      }
 
       if (detectActiveFields) {
         const sampleResult = await collectViaAngularSmartListService(true);

@@ -7,7 +7,13 @@
   const EXPORT_MENU_ID = 'dc-export-fields-menu';
   const STORAGE_KEY = 'dcExportFieldConfigV3';
   const LEGACY_STORAGE_KEY = 'dcExportFieldConfigV2';
-  const BRIDGE_VERSION = '0.1.8';
+  const BRIDGE_VERSION = (() => {
+    try {
+      return chrome.runtime?.getManifest?.()?.version || '0.1.9';
+    } catch {
+      return '0.1.9';
+    }
+  })();
   const BRIDGE_INSTANCE_ID = `${BRIDGE_VERSION}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   function formatLocalTimestamp(date = new Date()) {
@@ -261,42 +267,177 @@
     }
   }
 
-  function showBanner(message, tone = 'info') {
+  let activeToastTimer = null;
+  let activeToastRemoveTimer = null;
+
+  function dismissBanner() {
+    if (activeToastTimer) {
+      clearTimeout(activeToastTimer);
+      activeToastTimer = null;
+    }
+    if (activeToastRemoveTimer) {
+      clearTimeout(activeToastRemoveTimer);
+      activeToastRemoveTimer = null;
+    }
     const existing = document.getElementById('dc-bridge-banner');
     if (existing) existing.remove();
+  }
+
+  function showBanner(message, tone = 'info', options = {}) {
+    dismissBanner();
 
     const colors = {
-      info: { bg: '#0f172a', border: '#38bdf8' },
-      success: { bg: '#064e3b', border: '#34d399' },
-      warn: { bg: '#78350f', border: '#fbbf24' }
+      info: '#111827',
+      success: '#065f46',
+      warn: '#92400e'
     };
-    const palette = colors[tone] || colors.info;
+    const bg = colors[tone] || colors.info;
+    const durationMs = typeof options.durationMs === 'number' ? options.durationMs : 4200;
+    const persistent = Boolean(options.persistent);
 
     const el = document.createElement('div');
     el.id = 'dc-bridge-banner';
-    el.textContent = message;
+    el.setAttribute('role', 'status');
     Object.assign(el.style, {
       position: 'fixed',
-      top: '16px',
-      right: '16px',
+      bottom: '20px',
+      left: '50%',
+      transform: 'translateX(-50%)',
       zIndex: '2147483647',
-      padding: '11px 16px',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '12px',
+      maxWidth: 'min(560px, calc(100vw - 32px))',
+      padding: '11px 14px 11px 16px',
       borderRadius: '10px',
-      background: palette.bg,
+      background: bg,
       color: '#f8fafc',
-      border: `1px solid ${palette.border}`,
-      fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+      border: 'none',
+      fontFamily: "Roboto, 'Helvetica Neue', sans-serif",
       fontSize: '13px',
-      fontWeight: '600',
-      boxShadow: '0 12px 28px rgba(0, 0, 0, 0.3)',
-      transition: 'opacity 200ms ease'
+      fontWeight: '500',
+      lineHeight: '1.35',
+      boxShadow: '0 12px 32px rgba(0, 0, 0, 0.45)',
+      overflow: 'hidden',
+      transition: 'opacity 180ms ease'
     });
 
+    const textEl = document.createElement('span');
+    textEl.textContent = message;
+    textEl.style.flex = '1';
+    el.appendChild(textEl);
+
+    let cancelBtn = null;
+    if (typeof options.onCancel === 'function') {
+      cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = 'Cancel';
+      Object.assign(cancelBtn.style, {
+        border: 'none',
+        borderRadius: '6px',
+        padding: '4px 10px',
+        background: 'rgba(255, 255, 255, 0.14)',
+        color: '#ffffff',
+        fontFamily: 'inherit',
+        fontSize: '12px',
+        fontWeight: '600',
+        cursor: 'pointer',
+        flexShrink: '0'
+      });
+      cancelBtn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        options.onCancel();
+      });
+      el.appendChild(cancelBtn);
+    }
+
+    if (!persistent) {
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '✕';
+      closeBtn.setAttribute('aria-label', 'Dismiss notification');
+      Object.assign(closeBtn.style, {
+        border: 'none',
+        borderRadius: '6px',
+        width: '24px',
+        height: '24px',
+        padding: '0',
+        background: 'transparent',
+        color: 'rgba(248, 250, 252, 0.78)',
+        fontFamily: 'inherit',
+        fontSize: '13px',
+        cursor: 'pointer',
+        display: 'grid',
+        placeItems: 'center',
+        flexShrink: '0'
+      });
+      closeBtn.addEventListener('click', () => dismissBanner());
+      el.appendChild(closeBtn);
+    }
+
+    let progressBar = null;
+    if (options.showProgress) {
+      const track = document.createElement('div');
+      Object.assign(track.style, {
+        position: 'absolute',
+        left: '0',
+        right: '0',
+        bottom: '0',
+        height: '3px',
+        background: 'rgba(255, 255, 255, 0.12)'
+      });
+      progressBar = document.createElement('div');
+      Object.assign(progressBar.style, {
+        height: '100%',
+        width: '0%',
+        background: '#3b82f6',
+        transition: 'width 180ms ease'
+      });
+      track.appendChild(progressBar);
+      el.appendChild(track);
+    }
+
     (document.body || document.documentElement).appendChild(el);
-    setTimeout(() => {
-      el.style.opacity = '0';
-      setTimeout(() => el.remove(), 240);
-    }, 3600);
+
+    if (!persistent && durationMs > 0) {
+      let remaining = durationMs;
+      let startedAt = Date.now();
+
+      const startTimer = () => {
+        startedAt = Date.now();
+        activeToastTimer = setTimeout(() => {
+          el.style.opacity = '0';
+          activeToastRemoveTimer = setTimeout(() => {
+            if (el.isConnected) el.remove();
+          }, 200);
+        }, remaining);
+      };
+
+      el.addEventListener('mouseenter', () => {
+        if (activeToastTimer) {
+          clearTimeout(activeToastTimer);
+          activeToastTimer = null;
+          remaining = Math.max(800, remaining - (Date.now() - startedAt));
+        }
+      });
+      el.addEventListener('mouseleave', () => {
+        if (!activeToastTimer && el.isConnected && el.style.opacity !== '0') {
+          startTimer();
+        }
+      });
+
+      startTimer();
+    }
+
+    return {
+      update(nextText, percent = null) {
+        textEl.textContent = nextText;
+        if (progressBar && typeof percent === 'number' && Number.isFinite(percent)) {
+          progressBar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+        }
+      },
+      dismiss: dismissBanner
+    };
   }
 
   function csvEscape(value) {
@@ -329,8 +470,10 @@
     });
   }
 
+  let exportInFlight = false;
+
   async function handleExportClick(btn) {
-    if (btn.disabled) return;
+    if (exportInFlight || btn.disabled) return;
     if (!hasValidRuntime()) {
       showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
       return;
@@ -343,68 +486,160 @@
     }
     saveConfig();
 
-    btn.disabled = true;
-    const originalText = btn.textContent;
-    btn.textContent = 'Exporting...';
-    showBanner('Fetching filtered records via DriveCentric Smart List service...', 'info');
+    exportInFlight = true;
+    const exportStartedAt = performance.now();
+    const setBtnState = (disabled, text) => {
+      const liveBtn = document.getElementById(EXPORT_BTN_ID) || btn;
+      liveBtn.disabled = disabled;
+      liveBtn.textContent = text;
+    };
 
-    try {
-      const res = await chrome.runtime.sendMessage({
-        type: 'DC_EXPORT_ALL_PAGE_LEADS',
-        fields: activeColumns.map((c) => c.key)
-      });
-      if (!res?.ok || res.result?.status !== 'ready') {
-        showBanner(res?.error || 'Could not collect leads from this view.', 'warn');
+    const originalText = btn.textContent || 'Export';
+    setBtnState(true, 'Exporting…');
+
+    let port = null;
+    let userCancelled = false;
+    let finished = false;
+    const seenKeys = new Set();
+    const uniqueCustomers = new Set();
+    const csvChunks = [`${activeColumns.map((c) => csvEscape(c.key)).join(',')}\n`];
+    let totalRows = 0;
+    let targetTotal = 0;
+    let exportMethod = viewType === 'appointments' ? 'angular-appointments' : 'angular-service';
+
+    const progressToast = showBanner('Connecting to DriveCentric Smart List…', 'info', {
+      persistent: true,
+      showProgress: true,
+      onCancel: () => {
+        userCancelled = true;
+        try {
+          port?.postMessage({ type: 'cancel' });
+          port?.disconnect();
+        } catch {
+          // ignore
+        }
+        finalize('cancelled');
+      }
+    });
+
+    const finalize = (outcome, extra = {}) => {
+      if (finished) return;
+      finished = true;
+      exportInFlight = false;
+      setBtnState(false, originalText);
+      try {
+        port?.disconnect();
+      } catch {
+        // ignore
+      }
+      port = null;
+
+      if (outcome === 'cancelled') {
+        showBanner(
+          totalRows > 0
+            ? `Export cancelled (${totalRows.toLocaleString()} rows fetched before cancel).`
+            : 'Export cancelled.',
+          'warn'
+        );
         return;
       }
 
-      const leads = Array.isArray(res.result.leads) ? res.result.leads : [];
-      if (leads.length === 0) {
-        showBanner('No leads found in this view.', 'warn');
+      if (outcome === 'error') {
+        showBanner(extra.error || 'Could not collect records from this view.', 'warn');
         return;
       }
 
-      const fallbackStoreGuid = res.result.activeStoreId || res.crmStoreId || '';
-      const enriched = leads.map((l) => {
-        const storeGuid = l.storeGuid || fallbackStoreGuid;
-        const storeParam = storeGuid ? `?storeId=${encodeURIComponent(storeGuid)}` : '';
-        return {
-          ...l,
-          storeGuid,
-          deeplink: `drivecentric://lead/${l.customerId}${storeParam}`
-        };
-      });
+      if (totalRows === 0) {
+        showBanner('No records found in this view.', 'warn');
+        return;
+      }
 
-      const header = activeColumns.map((c) => csvEscape(c.key)).join(',');
-      const lines = enriched.map((row) =>
-        activeColumns.map((c) => csvEscape(row[c.key] ?? '')).join(',')
-      );
-      const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
+      const blob = new Blob(csvChunks, { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       const prefix =
-        res.result.method === 'angular-appointments' ? 'drivecentric-appointments' : 'drivecentric-leads';
+        exportMethod === 'angular-appointments' ? 'drivecentric-appointments' : 'drivecentric-leads';
       a.download = `${prefix}-${formatLocalTimestamp()}.csv`;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
 
-      const uniqueCustomers = new Set(enriched.map((l) => l.customerId)).size;
+      const noun = exportMethod === 'angular-appointments' ? 'appointments' : 'leads';
       const totalNote =
-        res.result.targetTotal && enriched.length < res.result.targetTotal
-          ? `${enriched.length}/${res.result.targetTotal} leads`
-          : `${enriched.length} leads`;
+        targetTotal && totalRows < targetTotal
+          ? `${totalRows.toLocaleString()}/${targetTotal.toLocaleString()} ${noun}`
+          : `${totalRows.toLocaleString()} ${noun}`;
       const uniqueNote =
-        uniqueCustomers !== enriched.length ? ` (${uniqueCustomers} unique customers)` : '';
+        uniqueCustomers.size !== totalRows ? ` · ${uniqueCustomers.size.toLocaleString()} unique` : '';
+      const elapsedSec = `${((performance.now() - exportStartedAt) / 1000).toFixed(1)}s`;
+      const failNote =
+        extra.failedPagesCount > 0 ? ` · ${extra.failedPagesCount} page(s) failed` : '';
       showBanner(
-        `Exported ${totalNote}${uniqueNote} · ${activeColumns.length} cols — CSV downloaded.`,
-        'success'
+        `✅ Exported ${totalNote}${uniqueNote} · ${elapsedSec}${failNote}`,
+        extra.failedPagesCount > 0 ? 'warn' : 'success'
       );
+    };
+
+    try {
+      port = chrome.runtime.connect({ name: 'dc-export' });
+      port.onMessage.addListener((msg) => {
+        if (finished || !msg || typeof msg !== 'object') return;
+        if (msg.type === 'batch') {
+          if (msg.method) exportMethod = msg.method;
+          if (msg.targetTotal && msg.targetTotal > targetTotal) targetTotal = msg.targetTotal;
+          const batchLines = [];
+          for (const tuple of msg.rows || []) {
+            const rowKey = tuple[0];
+            const customerId = tuple[1];
+            if (!rowKey || seenKeys.has(rowKey)) continue;
+            seenKeys.add(rowKey);
+            if (customerId) uniqueCustomers.add(customerId);
+            totalRows += 1;
+            const cells = tuple.slice(2);
+            batchLines.push(cells.map(csvEscape).join(','));
+          }
+          if (batchLines.length > 0) {
+            csvChunks.push(`${batchLines.join('\n')}\n`);
+          }
+          const pct = targetTotal > 0 ? Math.min(99, Math.round((totalRows / targetTotal) * 100)) : null;
+          const label =
+            targetTotal > 0
+              ? `Exporting ${totalRows.toLocaleString()} / ${targetTotal.toLocaleString()} (${pct}%)…`
+              : `Exporting ${totalRows.toLocaleString()} records…`;
+          progressToast.update(label, pct ?? 35);
+          setBtnState(true, pct !== null ? `Exporting ${pct}%` : `Exporting ${totalRows.toLocaleString()}`);
+          return;
+        }
+        if (msg.type === 'done') {
+          if (msg.method) exportMethod = msg.method;
+          if (msg.targetTotal) targetTotal = msg.targetTotal;
+          progressToast.update('Building CSV…', 100);
+          finalize('done', { failedPagesCount: msg.failedPagesCount || 0 });
+          return;
+        }
+        if (msg.type === 'cancelled') {
+          finalize('cancelled');
+          return;
+        }
+        if (msg.type === 'error') {
+          finalize('error', { error: msg.error });
+        }
+      });
+
+      port.onDisconnect.addListener(() => {
+        if (!finished) {
+          finalize(userCancelled ? 'cancelled' : 'error', {
+            error: 'Export connection closed unexpectedly.'
+          });
+        }
+      });
+
+      port.postMessage({
+        type: 'start',
+        fields: activeColumns.map((c) => c.key)
+      });
     } catch (err) {
-      showBanner(err?.message || 'Failed to export leads.', 'warn');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = originalText;
+      finalize('error', { error: err?.message || 'Failed to start export.' });
     }
   }
 
@@ -1479,6 +1714,7 @@
       startBoundedMountWatch();
       window.addEventListener('hashchange', startBoundedMountWatch);
       window.addEventListener('popstate', startBoundedMountWatch);
+      window.navigation?.addEventListener?.('navigatesuccess', startBoundedMountWatch);
     }
   });
 

@@ -1034,3 +1034,209 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return false;
 });
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'dc-export') return;
+  if (!isDriveCentricTopFrameSender(port.sender)) {
+    try {
+      port.disconnect();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  const tabId = port.sender.tab.id;
+  let cancelled = false;
+  let started = false;
+
+  const safePost = (payload) => {
+    if (cancelled) return false;
+    try {
+      port.postMessage(payload);
+      return true;
+    } catch {
+      cancelled = true;
+      return false;
+    }
+  };
+
+  port.onDisconnect.addListener(() => {
+    cancelled = true;
+  });
+
+  const runBatch = async (pages, pageSize, fields) => {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: 'MAIN',
+      func: executeDriveCentricRequest,
+      args: [
+        {
+          action: 'export-pages-batch',
+          pages,
+          pageSize,
+          fields
+        }
+      ]
+    });
+    return results?.[0]?.result || null;
+  };
+
+  port.onMessage.addListener((msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'cancel') {
+      cancelled = true;
+      return;
+    }
+    if (msg.type !== 'start' || started) return;
+    started = true;
+
+    const fields = Array.isArray(msg.fields) ? msg.fields : null;
+
+    (async () => {
+      const { settings } = await getEffectiveSettings();
+      if (settings.disableExport) {
+        safePost({ type: 'error', error: 'Smart List export is disabled by your organization.' });
+        return;
+      }
+
+      // 1. Probe first page to determine indexing, actual page size, and target total.
+      let probe = await runBatch([1], null, fields);
+      if (cancelled) {
+        safePost({ type: 'cancelled' });
+        return;
+      }
+      if (!probe || probe.status !== 'ready') {
+        safePost({
+          type: 'error',
+          error: probe?.detail || 'Smart List service unavailable on this view.'
+        });
+        return;
+      }
+
+      let startPage = probe.startPage ?? 1;
+      let method = probe.method || 'angular-service';
+      let targetTotal = Number(probe.targetTotal || 0);
+      let pageSize = Number(probe.effectiveBatchSize || 500);
+      let firstCount = Number(probe.pageCounts?.[1] ?? probe.rows?.length ?? 0);
+
+      // Handle 0-based Leads list if page 1 came back empty.
+      if (firstCount === 0 && method !== 'angular-appointments') {
+        const probe0 = await runBatch([0], pageSize, fields);
+        if (cancelled) return;
+        if (probe0 && probe0.status === 'ready' && (probe0.rows?.length || 0) > 0) {
+          probe = probe0;
+          startPage = 0;
+          firstCount = Number(probe0.pageCounts?.[0] ?? probe0.rows?.length ?? 0);
+          if (!targetTotal && probe0.targetTotal) targetTotal = Number(probe0.targetTotal);
+        }
+      }
+
+      if (probe.rows?.length) {
+        safePost({
+          type: 'batch',
+          method,
+          targetTotal,
+          rows: probe.rows
+        });
+      }
+
+      const actualPageSize = firstCount > 0 ? Math.min(pageSize, firstCount) : pageSize;
+      const doneAfterProbe =
+        firstCount === 0 ||
+        (targetTotal > 0 && firstCount >= targetTotal) ||
+        (!targetTotal && firstCount < pageSize);
+
+      if (doneAfterProbe) {
+        safePost({ type: 'done', method, targetTotal, failedPagesCount: probe.failedPages?.length || 0 });
+        return;
+      }
+
+      // 2. Fan out remaining pages in bounded parallel batches (4 pages at a time, adaptive backoff).
+      let concurrency = 4;
+      const maxPages = targetTotal > 0
+        ? Math.min(2000, Math.ceil(targetTotal / Math.max(actualPageSize, 1)) + 2)
+        : 500;
+      let nextPage = startPage + 1;
+      const retryQueue = [];
+      const retryAttempts = new Map();
+      let failedPagesCount = 0;
+      let reachedEnd = false;
+
+      while (!cancelled && (retryQueue.length > 0 || (!reachedEnd && nextPage < startPage + maxPages))) {
+        const batchPages = [];
+        while (batchPages.length < concurrency && retryQueue.length > 0) {
+          batchPages.push(retryQueue.shift());
+        }
+        while (batchPages.length < concurrency && !reachedEnd && nextPage < startPage + maxPages) {
+          batchPages.push(nextPage);
+          nextPage += 1;
+        }
+        if (batchPages.length === 0) break;
+
+        const batchRes = await runBatch(batchPages, pageSize, fields);
+        if (cancelled) {
+          safePost({ type: 'cancelled', method, targetTotal });
+          return;
+        }
+        if (!batchRes || batchRes.status !== 'ready') {
+          failedPagesCount += batchPages.length;
+          break;
+        }
+
+        if (batchRes.targetTotal && batchRes.targetTotal > targetTotal) {
+          targetTotal = Number(batchRes.targetTotal);
+        }
+
+        if (batchRes.rows?.length) {
+          safePost({
+            type: 'batch',
+            method,
+            targetTotal,
+            rows: batchRes.rows
+          });
+        }
+
+        // Check if any page in the batch was empty or short (signals end of dataset).
+        for (const p of batchPages) {
+          if (Object.hasOwn(batchRes.pageCounts || {}, p)) {
+            const count = Number(batchRes.pageCounts[p]);
+            if (count === 0 || (!targetTotal && count < actualPageSize)) {
+              reachedEnd = true;
+            }
+          }
+        }
+
+        // Retry failed pages with adaptive concurrency step-down + backoff.
+        if (Array.isArray(batchRes.failedPages) && batchRes.failedPages.length > 0) {
+          if (batchRes.rateLimited || batchRes.failedPages.length >= 2) {
+            concurrency = Math.max(1, Math.floor(concurrency / 2));
+          }
+          let scheduledRetry = false;
+          for (const fail of batchRes.failedPages) {
+            const tries = (retryAttempts.get(fail.page) || 0) + 1;
+            if (tries <= 2) {
+              retryAttempts.set(fail.page, tries);
+              retryQueue.push(fail.page);
+              scheduledRetry = true;
+            } else {
+              failedPagesCount += 1;
+            }
+          }
+          if (scheduledRetry) {
+            const delayMs = 600 * Math.pow(2, Math.max(0, 4 - concurrency)) + Math.floor(Math.random() * 250);
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+      }
+
+      if (cancelled) {
+        safePost({ type: 'cancelled', method, targetTotal });
+      } else {
+        safePost({ type: 'done', method, targetTotal, failedPagesCount });
+      }
+    })().catch((err) => {
+      safePost({ type: 'error', error: err?.message || String(err) });
+    });
+  });
+});

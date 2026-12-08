@@ -77,49 +77,99 @@
   }
 
   let activeToastHost = null;
+  let activeToastTimer = null;
 
-  function showMiniToast(text, isError = false) {
+  function dismissMiniToast() {
+    if (activeToastTimer) {
+      clearTimeout(activeToastTimer);
+      activeToastTimer = null;
+    }
     if (activeToastHost) {
       activeToastHost.remove();
       activeToastHost = null;
     }
+  }
+
+  function showMiniToast(text, isError = false) {
+    dismissMiniToast();
 
     const host = document.createElement('div');
     Object.assign(host.style, {
       position: 'fixed',
-      bottom: '18px',
-      right: '18px',
-      zIndex: '2147483647',
-      pointerEvents: 'none'
+      bottom: '20px',
+      left: '50%',
+      transform: 'translateX(-50%)',
+      zIndex: '2147483647'
     });
     const shadow = host.attachShadow({ mode: 'closed' });
 
     const toast = document.createElement('div');
-    toast.textContent = text;
     Object.assign(toast.style, {
-      padding: '10px 14px',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '10px',
+      padding: '10px 12px 10px 16px',
       borderRadius: '10px',
-      background: isError ? '#991b1b' : '#0f172a',
+      background: isError ? '#991b1b' : '#111827',
       color: '#f8fafc',
-      fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+      fontFamily: "Roboto, 'Helvetica Neue', system-ui, sans-serif",
       fontSize: '13px',
       fontWeight: '500',
-      boxShadow: '0 10px 25px rgba(0, 0, 0, 0.25)',
-      border: '1px solid rgba(255, 255, 255, 0.14)',
-      pointerEvents: 'none',
+      boxShadow: '0 12px 32px rgba(0, 0, 0, 0.4)',
+      border: 'none',
       transition: 'opacity 180ms ease'
     });
 
+    const label = document.createElement('span');
+    label.textContent = text;
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '✕';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    Object.assign(closeBtn.style, {
+      border: 'none',
+      background: 'transparent',
+      color: 'rgba(248, 250, 252, 0.78)',
+      fontFamily: 'inherit',
+      fontSize: '13px',
+      cursor: 'pointer',
+      padding: '2px 4px',
+      lineHeight: '1'
+    });
+    closeBtn.addEventListener('click', () => dismissMiniToast());
+
+    toast.append(label, closeBtn);
     shadow.appendChild(toast);
     (document.body || document.documentElement).appendChild(host);
     activeToastHost = host;
-    setTimeout(() => {
-      toast.style.opacity = '0';
-      setTimeout(() => {
-        host.remove();
-        if (activeToastHost === host) activeToastHost = null;
-      }, 220);
-    }, 2400);
+
+    let remaining = 2800;
+    let startedAt = Date.now();
+    const startTimer = () => {
+      startedAt = Date.now();
+      activeToastTimer = setTimeout(() => {
+        toast.style.opacity = '0';
+        setTimeout(() => {
+          if (activeToastHost === host) dismissMiniToast();
+        }, 200);
+      }, remaining);
+    };
+
+    toast.addEventListener('mouseenter', () => {
+      if (activeToastTimer) {
+        clearTimeout(activeToastTimer);
+        activeToastTimer = null;
+        remaining = Math.max(800, remaining - (Date.now() - startedAt));
+      }
+    });
+    toast.addEventListener('mouseleave', () => {
+      if (!activeToastTimer && activeToastHost === host && toast.style.opacity !== '0') {
+        startTimer();
+      }
+    });
+
+    startTimer();
   }
 
   function findDeeplinkFromEvent(event) {
