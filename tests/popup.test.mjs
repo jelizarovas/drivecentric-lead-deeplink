@@ -180,6 +180,8 @@ test('filter presets & data-layer stage exclusions: Tier-2 sender guards, RxJS O
   assert.match(openerJs, /shouldExcludeLeadItem/);
   assert.match(openerJs, /\[PipelineView Applied Filters\] Clear Filters/);
   assert.match(openerJs, /\[PipelineView Applied Filters\] Set Date filter/);
+  assert.match(openerJs, /action === 'switch-store'/);
+  assert.match(bgJs, /async function switchStoreInDriveCentric/);
 
   // UI bridge invariants: Presets button & modal, preset cap, zero innerHTML, trusted click/drag checks
   assert.match(bridgeJs, /dc-presets-btn/);
@@ -188,4 +190,126 @@ test('filter presets & data-layer stage exclusions: Tier-2 sender guards, RxJS O
   assert.match(bridgeJs, /MAX_SAVED_PRESETS/);
   assert.match(bridgeJs, /if \(!e\.isTrusted \|\| !dragPresetId/);
   assert.doesNotMatch(bridgeJs, /\.innerHTML\s*=/);
+});
+
+test('store-switch safety: selectable-store precheck, modal guard, response validation, and enterprise lock', async () => {
+  const bgJs = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+  const { executeDriveCentricRequest } = await import('../extension/shared/drivecentric-main-opener.js');
+
+  // Background hardening invariants
+  assert.match(bgJs, /const \{ settings, lockedKeys \} = await getEffectiveSettings\(\);/);
+  assert.match(bgJs, /status: 'store-locked'/);
+  assert.match(bgJs, /const storeSwitchInFlight = new Map\(\);/);
+  assert.match(bgJs, /function reloadTabAndWait\(/);
+  assert.match(bgJs, /async function waitForTabStoreId\(/);
+  assert.match(bgJs, /switchResult\?\.status === 'no-store-access'/);
+  assert.match(bgJs, /switchResult\?\.status === 'close-current-lead'/);
+
+  const STORE_A = '11111111-1111-4111-8111-111111111111';
+  const STORE_B = '22222222-2222-4222-8222-222222222222';
+  const STORE_DENIED = '33333333-3333-4333-8333-333333333333';
+
+  const makeObs = (fn) => ({
+    subscribe(observer) {
+      fn(observer);
+      return { unsubscribe() {} };
+    }
+  });
+
+  const runWithMock = async ({ selectableStores, changeStoreImpl, openDialogs = [], modalBehavior = 'auto-close', targetStoreId = STORE_B }) => {
+    let changeStoreCalled = 0;
+    const openerSvc = { openCarousel: () => {}, dialogService: { openV2: () => {}, openDialogs } };
+    const storeSvc = { getStoreGuid: () => STORE_A, getCurrentStoreId: () => STORE_A };
+    const changeStoreSvc = {
+      getSelectableStores: () => selectableStores,
+      changeStore: (id) => {
+        changeStoreCalled += 1;
+        return changeStoreImpl(id);
+      }
+    };
+
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevLocation = globalThis.location;
+    try {
+      globalThis.location = { protocol: 'https:', hostname: 'live.drivecentric.io' };
+      globalThis.document = { querySelectorAll: () => [] };
+      const mockWindow = {
+        setTimeout,
+        clearTimeout,
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+        getAllAngularTestabilities: () => [
+          {
+            _destroyRef: {
+              records: new Map([
+                [1, { value: openerSvc }],
+                [2, { value: storeSvc }],
+                [3, { value: changeStoreSvc }]
+              ])
+            }
+          }
+        ]
+      };
+      mockWindow.top = mockWindow;
+      globalThis.window = mockWindow;
+      const result = await executeDriveCentricRequest({
+        action: 'switch-store',
+        modalBehavior,
+        target: { provider: 'drivecentric', crmStoreId: targetStoreId }
+      });
+      return { result, changeStoreCalled };
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+      globalThis.location = prevLocation;
+    }
+  };
+
+  // 1. Unauthorized store: pre-check blocks BEFORE calling changeStore
+  const denied = await runWithMock({
+    selectableStores: makeObs((o) => o.next([{ storeId: STORE_A }, { storeId: STORE_B }])),
+    changeStoreImpl: () => makeObs((o) => o.next({ hasStoreGroupChanged: false })),
+    targetStoreId: STORE_DENIED
+  });
+  assert.equal(denied.result.status, 'no-store-access');
+  assert.equal(denied.changeStoreCalled, 0);
+
+  // 2. Open non-lead dialog: blocks BEFORE calling changeStore (protects unsaved work)
+  const blockedModal = await runWithMock({
+    selectableStores: makeObs((o) => o.next([{ storeId: STORE_A }, { storeId: STORE_B }])),
+    changeStoreImpl: () => makeObs((o) => o.next({ hasStoreGroupChanged: false })),
+    openDialogs: [{ ref: { componentInstance: {} } }]
+  });
+  assert.equal(blockedModal.result.status, 'close-current-lead');
+  assert.equal(blockedModal.changeStoreCalled, 0);
+
+  // 3. Empty complete, null, and error-shaped changeStore responses are rejected (never 'switched')
+  for (const impl of [
+    () => makeObs((o) => o.complete()),
+    () => makeObs((o) => o.next(null)),
+    () => makeObs((o) => o.next({ error: 'Access denied' })),
+    () => makeObs((o) => o.error(new Error('HTTP 403 https://internal/api')))
+  ]) {
+    const res = await runWithMock({
+      selectableStores: makeObs((o) => o.next([{ storeId: STORE_A }, { storeId: STORE_B }])),
+      changeStoreImpl: impl
+    });
+    assert.equal(res.result.status, 'switch-failed');
+    assert.equal(res.result.detail, undefined, 'must not leak raw error details');
+  }
+
+  // 4. Different store group triggers relogin-required
+  const relogin = await runWithMock({
+    selectableStores: makeObs((o) => o.next([{ storeId: STORE_A }, { storeId: STORE_B }])),
+    changeStoreImpl: () => makeObs((o) => o.next({ hasStoreGroupChanged: true }))
+  });
+  assert.equal(relogin.result.status, 'relogin-required');
+
+  // 5. Authorized store with clean response succeeds
+  const ok = await runWithMock({
+    selectableStores: makeObs((o) => o.next([{ storeId: STORE_A }, { storeId: STORE_B }])),
+    changeStoreImpl: () => makeObs((o) => o.next({ hasStoreGroupChanged: false }))
+  });
+  assert.equal(ok.result.status, 'switched');
+  assert.equal(ok.changeStoreCalled, 1);
 });

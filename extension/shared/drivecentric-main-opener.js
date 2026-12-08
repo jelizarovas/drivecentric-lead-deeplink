@@ -22,6 +22,7 @@ export async function executeDriveCentricRequest(request) {
   const getPipelineFilters = request?.action === 'get-pipeline-filters';
   const applyPipelineFilters = request?.action === 'apply-pipeline-filters';
   const setStageExclusions = request?.action === 'set-stage-exclusions';
+  const switchStore = request?.action === 'switch-store';
   if (
     !capture &&
     !open &&
@@ -33,7 +34,8 @@ export async function executeDriveCentricRequest(request) {
     !exportPagesBatch &&
     !getPipelineFilters &&
     !applyPipelineFilters &&
-    !setStageExclusions
+    !setStageExclusions &&
+    !switchStore
   ) {
     return { status: 'invalid-request' };
   }
@@ -48,6 +50,9 @@ export async function executeDriveCentricRequest(request) {
 
   if (open && !customerId) {
     return { status: 'invalid-request', detail: 'customerId must be a valid UUID' };
+  }
+  if (switchStore && !requiredStoreId) {
+    return { status: 'invalid-request', detail: 'crmStoreId must be a valid UUID' };
   }
   // storeId is completely optional when absent/empty, but fail closed if explicitly supplied and malformed.
   if (open && rawStoreId && !requiredStoreId) {
@@ -70,7 +75,7 @@ export async function executeDriveCentricRequest(request) {
       return { status: 'unavailable', detail: 'Not on a live DriveCentric origin' };
     }
 
-    if (open && window[pendingKey]) return { status: 'busy' };
+    if ((open || switchStore) && window[pendingKey]) return { status: 'busy' };
     if (typeof window.getAllAngularTestabilities !== 'function') {
       return { status: 'unavailable', detail: 'Angular testabilities unavailable' };
     }
@@ -1595,6 +1600,205 @@ export async function executeDriveCentricRequest(request) {
       };
     }
 
+    const hasBlockingDialog = (state) =>
+      Boolean(
+        state.dialogs.length ||
+          state.carousels.length ||
+          state.cards.length ||
+          visible("mat-dialog-container, [role='dialog'], .modal.show").length
+      );
+
+    if (switchStore) {
+      if (activeStoreId === requiredStoreId) {
+        return { status: 'already-in-store', activeStoreId };
+      }
+
+      // Protect unsaved work: never switch stores / reload over a blocking modal.
+      if (hasBlockingDialog(current)) {
+        if (
+          modalBehavior === 'block' ||
+          current.nonLeadDialogs.length > 0 ||
+          current.leadDialogs.length === 0
+        ) {
+          return { status: 'close-current-lead', crmStoreId: activeStoreId };
+        }
+      }
+
+      pending = {};
+      window[pendingKey] = pending;
+
+      const changeStoreSvcs = new Set();
+      for (const testability of testabilities) {
+        const records = testability?._destroyRef?.records;
+        if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
+        for (const record of records.values()) {
+          const svc = record?.value;
+          if (
+            svc &&
+            typeof svc === 'object' &&
+            typeof svc.changeStore === 'function' &&
+            typeof svc.getSelectableStores === 'function'
+          ) {
+            changeStoreSvcs.add(svc);
+          }
+        }
+      }
+      if (changeStoreSvcs.size !== 1) {
+        return { status: 'unavailable', detail: 'DriveCentric store-switch service unavailable' };
+      }
+      const [changeStoreSvc] = changeStoreSvcs;
+
+      const awaitRxOrPromise = (source, timeoutMs) =>
+        new Promise((resolve) => {
+          if (source && typeof source.subscribe === 'function') {
+            let settled = false;
+            let sub;
+            const timer = window.setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                sub?.unsubscribe?.();
+                resolve({ ok: false, timedOut: true, hasValue: false, value: null });
+              }
+            }, timeoutMs);
+            sub = source.subscribe({
+              next: (val) => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(timer);
+                sub?.unsubscribe?.();
+                resolve({ ok: true, timedOut: false, hasValue: true, value: val });
+              },
+              error: () => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(timer);
+                resolve({ ok: false, timedOut: false, hasValue: false, value: null });
+              },
+              complete: () => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(timer);
+                resolve({ ok: true, timedOut: false, hasValue: false, value: null });
+              }
+            });
+            if (settled) sub?.unsubscribe?.();
+            return;
+          }
+          if (source && typeof source.then === 'function') {
+            let settled = false;
+            const timer = window.setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                resolve({ ok: false, timedOut: true, hasValue: false, value: null });
+              }
+            }, timeoutMs);
+            Promise.resolve(source).then(
+              (val) => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(timer);
+                resolve({ ok: true, timedOut: false, hasValue: true, value: val });
+              },
+              () => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(timer);
+                resolve({ ok: false, timedOut: false, hasValue: false, value: null });
+              }
+            );
+            return;
+          }
+          resolve({ ok: true, timedOut: false, hasValue: true, value: source });
+        });
+
+      const extractSelectableStoreGuids = (root) => {
+        const guids = new Set();
+        const seen = new WeakSet();
+        let visited = 0;
+        const walk = (val, depth) => {
+          if (val == null || depth > 4 || visited > 1024) return;
+          visited += 1;
+          if (typeof val === 'string') {
+            const id = normalizeId(val);
+            if (id) guids.add(id);
+            return;
+          }
+          if (typeof val !== 'object') return;
+          if (seen.has(val)) return;
+          seen.add(val);
+          if (Array.isArray(val)) {
+            for (const item of val) walk(item, depth + 1);
+            return;
+          }
+          for (const [k, v] of Object.entries(val)) {
+            if (typeof v === 'string') {
+              if (/^(store)?(guid|id)$/i.test(k) || k === 'uuid') {
+                const id = normalizeId(v);
+                if (id) guids.add(id);
+              }
+            } else if (v && typeof v === 'object') {
+              walk(v, depth + 1);
+            }
+          }
+        };
+        walk(root, 0);
+        return guids;
+      };
+
+      // Pre-check that the authenticated user can actually select the requested store before mutating session.
+      let selectableRaw;
+      try {
+        selectableRaw = changeStoreSvc.getSelectableStores();
+      } catch {
+        return { status: 'switch-failed', activeStoreId, requiredStoreId };
+      }
+      const selectableOutcome = await awaitRxOrPromise(selectableRaw, 8000);
+      if (!selectableOutcome.ok || !selectableOutcome.hasValue || selectableOutcome.value == null) {
+        return { status: 'switch-failed', activeStoreId, requiredStoreId };
+      }
+      const selectableGuids = extractSelectableStoreGuids(selectableOutcome.value);
+      if (!selectableGuids.has(requiredStoreId)) {
+        return { status: 'no-store-access', activeStoreId, requiredStoreId };
+      }
+
+      let switchObs;
+      try {
+        switchObs = changeStoreSvc.changeStore(requiredStoreId);
+      } catch {
+        return { status: 'switch-failed', activeStoreId, requiredStoreId };
+      }
+      if (!switchObs || typeof switchObs.subscribe !== 'function') {
+        return { status: 'switch-failed', activeStoreId, requiredStoreId };
+      }
+      const switchOutcome = await awaitRxOrPromise(switchObs, 12000);
+      if (!switchOutcome.ok || !switchOutcome.hasValue || switchOutcome.value == null) {
+        return {
+          status: switchOutcome.timedOut ? 'switch-timeout' : 'switch-failed',
+          activeStoreId,
+          requiredStoreId
+        };
+      }
+      const switchRes = switchOutcome.value;
+      if (typeof switchRes === 'object') {
+        if (
+          switchRes.error ||
+          switchRes.errors ||
+          switchRes.success === false ||
+          switchRes.ok === false
+        ) {
+          return { status: 'switch-failed', activeStoreId, requiredStoreId };
+        }
+        if (switchRes.hasStoreGroupChanged) {
+          return { status: 'relogin-required', activeStoreId, requiredStoreId };
+        }
+        return { status: 'switched', previousStoreId: activeStoreId, requiredStoreId };
+      }
+      if (switchRes === true) {
+        return { status: 'switched', previousStoreId: activeStoreId, requiredStoreId };
+      }
+      return { status: 'switch-failed', activeStoreId, requiredStoreId };
+    }
+
     // If the topmost open modal is already this customer, nothing to do.
     if (current.topSelection?.customerId === customerId) {
       return { status: 'already-open', customerId, crmStoreId: activeStoreId };
@@ -1603,14 +1807,6 @@ export async function executeDriveCentricRequest(request) {
     // Acquire per-tab lock BEFORE any async close/wait to prevent concurrent openCarousel races.
     pending = {};
     window[pendingKey] = pending;
-
-    const hasBlockingDialog = (state) =>
-      Boolean(
-        state.dialogs.length ||
-          state.carousels.length ||
-          state.cards.length ||
-          visible("mat-dialog-container, [role='dialog'], .modal.show").length
-      );
 
     if (hasBlockingDialog(current)) {
       if (modalBehavior === 'block') {

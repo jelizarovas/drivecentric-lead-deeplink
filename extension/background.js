@@ -336,9 +336,85 @@ async function readTabStoreId(tabId) {
   }
 }
 
+const storeSwitchInFlight = new Map();
+
+function reloadTabAndWait(tabId, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let sawLoading = false;
+
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve(ok);
+    };
+
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId !== tabId) return;
+      if (changeInfo.status === 'loading') {
+        sawLoading = true;
+      } else if (changeInfo.status === 'complete' && sawLoading) {
+        finish(true);
+      }
+    };
+
+    const onRemoved = (removedTabId) => {
+      if (removedTabId === tabId) finish(false);
+    };
+
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+
+    chrome.tabs.reload(tabId).catch(() => finish(false));
+  });
+}
+
+async function waitForTabStoreId(tabId, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !isDriveCentricUrl(tab.url)) {
+      return { ok: false, signInRequired: true, storeId: '' };
+    }
+    const storeId = await readTabStoreId(tabId);
+    if (storeId) {
+      return { ok: true, signInRequired: false, storeId: storeId.toLowerCase() };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  return { ok: false, signInRequired: false, storeId: '' };
+}
+
+async function switchStoreInDriveCentric(tabId, storeId, modalBehavior = 'auto-close') {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: 'MAIN',
+      func: executeDriveCentricRequest,
+      args: [
+        {
+          action: 'switch-store',
+          modalBehavior,
+          target: {
+            provider: 'drivecentric',
+            crmStoreId: storeId
+          }
+        }
+      ]
+    });
+    return results?.[0]?.result || { status: 'switch-failed' };
+  } catch {
+    return { status: 'switch-failed' };
+  }
+}
+
 async function openLeadInDriveCentric(
   tabId,
-  { customerId, crmStoreId, modalBehavior, waitForBootstrap = false }
+  { customerId, crmStoreId, modalBehavior, waitForBootstrap = false, suppressWrongStoreToast = false }
 ) {
   await showToastInTab(tabId, `Opening DriveCentric lead ${customerId.slice(0, 8)}...`, 'info');
 
@@ -354,22 +430,30 @@ async function openLeadInDriveCentric(
       };
     }
 
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      world: 'MAIN',
-      func: executeDriveCentricRequest,
-      args: [
-        {
-          action: 'open-target',
-          modalBehavior: modalBehavior || 'auto-close',
-          target: {
-            provider: 'drivecentric',
-            customerId,
-            crmStoreId: crmStoreId || ''
+    let results;
+    try {
+      results = await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        world: 'MAIN',
+        func: executeDriveCentricRequest,
+        args: [
+          {
+            action: 'open-target',
+            modalBehavior: modalBehavior || 'auto-close',
+            target: {
+              provider: 'drivecentric',
+              customerId,
+              crmStoreId: crmStoreId || ''
+            }
           }
-        }
-      ]
-    });
+        ]
+      });
+    } catch {
+      result = { status: 'unavailable', detail: 'Tab is reloading' };
+      if (attempt === maxAttempts - 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      continue;
+    }
 
     result = results?.[0]?.result || { status: 'failed' };
     if (result.status !== 'unavailable' || attempt === maxAttempts - 1) {
@@ -414,8 +498,10 @@ async function openLeadInDriveCentric(
     }
   };
 
-  const toast = toastMap[result.status] || toastMap.failed;
-  await showToastInTab(tabId, toast.text, toast.tone);
+  if (!(suppressWrongStoreToast && result.status === 'wrong-store')) {
+    const toast = toastMap[result.status] || toastMap.failed;
+    await showToastInTab(tabId, toast.text, toast.tone);
+  }
 
   return result;
 }
@@ -428,19 +514,49 @@ async function handleOpenLead({ leadId, storeId, rawUrl, source = 'deeplink' }) 
     return { ok: false, status: 'invalid-request', error: 'Lead ID must be a valid UUID.' };
   }
 
-  const settings = await getSettings();
+  const { settings, lockedKeys } = await getEffectiveSettings();
+  const isStorePolicyLocked = lockedKeys.includes('crmStoreId');
+
   // storeId is completely optional when omitted/blank, but fail closed if explicitly supplied and malformed.
   const rawExplicitStore = (storeId || parsed?.storeId || extractOptionalStoreId(rawUrl) || '').trim();
   const rawSettingStore = (settings.crmStoreId || '').trim();
-  const rawStoreCandidate = rawExplicitStore || rawSettingStore;
-  const effectiveStoreId = rawStoreCandidate ? normalizeUuid(rawStoreCandidate) : '';
-  if (rawStoreCandidate && !effectiveStoreId) {
+  const normalizedExplicitStore = rawExplicitStore ? normalizeUuid(rawExplicitStore) : '';
+  const normalizedSettingStore = rawSettingStore ? normalizeUuid(rawSettingStore) : '';
+
+  if (rawExplicitStore && !normalizedExplicitStore) {
     return {
       ok: false,
       status: 'invalid-request',
       error: 'Store ID must be a valid UUID (or leave it empty).'
     };
   }
+  if (rawSettingStore && !normalizedSettingStore) {
+    return {
+      ok: false,
+      status: 'invalid-request',
+      error: 'Store ID must be a valid UUID (or leave it empty).'
+    };
+  }
+
+  // Enterprise policy lock: an explicit ?storeId= can never override a managed-policy-locked crmStoreId.
+  if (
+    isStorePolicyLocked &&
+    normalizedSettingStore &&
+    normalizedExplicitStore &&
+    normalizedExplicitStore !== normalizedSettingStore
+  ) {
+    return {
+      ok: false,
+      status: 'store-locked',
+      error: 'Store GUID is locked by enterprise policy.'
+    };
+  }
+
+  // If enterprise policy locks crmStoreId to empty string, disable cross-store auto-switching.
+  const allowAutoStoreSwitch = !(isStorePolicyLocked && !normalizedSettingStore);
+  const effectiveStoreId = isStorePolicyLocked
+    ? normalizedSettingStore || normalizedExplicitStore
+    : normalizedExplicitStore || normalizedSettingStore;
 
   const { targetTab, allMatchingTabs } = await findBestDriveCentricTab();
   let chosenTab = targetTab;
@@ -489,12 +605,173 @@ async function handleOpenLead({ leadId, storeId, rawUrl, source = 'deeplink' }) 
     }
   }
 
-  const bridgeResponse = await openLeadInDriveCentric(chosenTab.id, {
+  const modalBehavior = settings.modalBehavior || 'auto-close';
+
+  let bridgeResponse = await openLeadInDriveCentric(chosenTab.id, {
     customerId: normalizedLeadId,
     crmStoreId: effectiveStoreId,
-    modalBehavior: settings.modalBehavior || 'auto-close',
-    waitForBootstrap: createdNewTab
+    modalBehavior,
+    waitForBootstrap: createdNewTab,
+    suppressWrongStoreToast: Boolean(effectiveStoreId && allowAutoStoreSwitch)
   });
+
+  if (bridgeResponse?.status === 'wrong-store' && effectiveStoreId && allowAutoStoreSwitch) {
+    const existingSwitch = storeSwitchInFlight.get(chosenTab.id);
+    if (existingSwitch) {
+      if (existingSwitch.targetStoreId !== effectiveStoreId) {
+        bridgeResponse = {
+          status: 'busy',
+          detail: 'Another DriveCentric store switch is already in progress on this tab.'
+        };
+        await showToastInTab(chosenTab.id, bridgeResponse.detail, 'warn');
+      } else {
+        const joined = await existingSwitch.promise;
+        if (joined?.ok) {
+          bridgeResponse = await openLeadInDriveCentric(chosenTab.id, {
+            customerId: normalizedLeadId,
+            crmStoreId: effectiveStoreId,
+            modalBehavior,
+            waitForBootstrap: true
+          });
+        } else {
+          bridgeResponse = joined?.response || {
+            status: 'wrong-store',
+            detail: 'Could not switch to the required Store GUID — verify you have access to that store.'
+          };
+        }
+      }
+    } else {
+      const switchPromise = (async () => {
+        const switchToast =
+          allMatchingTabs.length > 1
+            ? 'Switching DriveCentric store (other DriveCentric tabs may need a refresh)...'
+            : 'Switching DriveCentric store...';
+        await showToastInTab(chosenTab.id, switchToast, 'info');
+
+        const switchResult = await switchStoreInDriveCentric(
+          chosenTab.id,
+          effectiveStoreId,
+          modalBehavior
+        );
+
+        if (switchResult?.status === 'switched') {
+          const reloaded = await reloadTabAndWait(chosenTab.id, 20000);
+          if (!reloaded) {
+            const resp = {
+              status: 'failed',
+              detail: 'Timed out waiting for DriveCentric to reload after switching stores.'
+            };
+            await showToastInTab(chosenTab.id, resp.detail, 'warn');
+            return { ok: false, response: resp };
+          }
+          const postStore = await waitForTabStoreId(chosenTab.id, 15000);
+          if (postStore.signInRequired) {
+            const resp = {
+              status: 'sign-in-required',
+              detail: 'Sign in to DriveCentric, then retry opening the lead.'
+            };
+            await showToastInTab(chosenTab.id, resp.detail, 'warn');
+            return { ok: false, response: resp };
+          }
+          if (!postStore.ok || postStore.storeId !== effectiveStoreId) {
+            const resp = {
+              status: 'wrong-store',
+              detail: 'Could not verify the switched DriveCentric store — verify you have access to that store.'
+            };
+            await showToastInTab(chosenTab.id, resp.detail, 'warn');
+            return { ok: false, response: resp };
+          }
+          return { ok: true, waitForBootstrap: true };
+        }
+
+        if (switchResult?.status === 'already-in-store') {
+          return { ok: true, waitForBootstrap: false };
+        }
+
+        if (switchResult?.status === 'close-current-lead') {
+          const resp = {
+            status: 'close-current-lead',
+            detail: 'Close the currently open DriveCentric modal first (or switch Modal Mode in Settings).'
+          };
+          await showToastInTab(chosenTab.id, resp.detail, 'warn');
+          return { ok: false, response: resp };
+        }
+
+        if (switchResult?.status === 'no-store-access') {
+          const resp = {
+            status: 'no-store-access',
+            detail: 'You do not have access to the requested DriveCentric store.'
+          };
+          await showToastInTab(chosenTab.id, resp.detail, 'warn');
+          return { ok: false, response: resp };
+        }
+
+        if (switchResult?.status === 'relogin-required') {
+          await reloadTabAndWait(chosenTab.id, 20000);
+          const resp = {
+            status: 'relogin-required',
+            detail: 'Target store belongs to a different store group — sign in to that store group and retry.'
+          };
+          await showToastInTab(chosenTab.id, resp.detail, 'warn');
+          return { ok: false, response: resp };
+        }
+
+        if (switchResult?.status === 'busy') {
+          const resp = {
+            status: 'busy',
+            detail: 'Another DriveCentric lead open request is already in progress.'
+          };
+          await showToastInTab(chosenTab.id, resp.detail, 'warn');
+          return { ok: false, response: resp };
+        }
+
+        if (switchResult?.status === 'switch-timeout') {
+          const postStore = await waitForTabStoreId(chosenTab.id, 3000);
+          if (postStore.ok && postStore.storeId === effectiveStoreId) {
+            return { ok: true, waitForBootstrap: false };
+          }
+          const resp = {
+            status: 'wrong-store',
+            detail: 'Timed out switching DriveCentric store — please retry.'
+          };
+          await showToastInTab(chosenTab.id, resp.detail, 'warn');
+          return { ok: false, response: resp };
+        }
+
+        const resp = {
+          status: 'wrong-store',
+          detail: 'Could not switch to the required Store GUID — verify you have access to that store.'
+        };
+        await showToastInTab(chosenTab.id, resp.detail, 'warn');
+        return { ok: false, response: resp };
+      })();
+
+      storeSwitchInFlight.set(chosenTab.id, {
+        targetStoreId: effectiveStoreId,
+        promise: switchPromise
+      });
+
+      let switchOutcome;
+      try {
+        switchOutcome = await switchPromise;
+      } finally {
+        if (storeSwitchInFlight.get(chosenTab.id)?.promise === switchPromise) {
+          storeSwitchInFlight.delete(chosenTab.id);
+        }
+      }
+
+      if (switchOutcome?.ok) {
+        bridgeResponse = await openLeadInDriveCentric(chosenTab.id, {
+          customerId: normalizedLeadId,
+          crmStoreId: effectiveStoreId,
+          modalBehavior,
+          waitForBootstrap: Boolean(switchOutcome.waitForBootstrap)
+        });
+      } else {
+        bridgeResponse = switchOutcome?.response || { status: 'failed' };
+      }
+    }
+  }
 
   const status = bridgeResponse?.status || 'failed';
   const ok = status === 'opened' || status === 'already-open';
