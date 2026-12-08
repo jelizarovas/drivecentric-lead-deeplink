@@ -1346,6 +1346,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return null;
   };
 
+  const sanitizeLastAttemptFilter = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+    if (mode === 'never') return { mode: 'never' };
+    if (mode !== 'older' && mode !== 'within') return null;
+    const unit = raw.unit === 'hours' ? 'hours' : 'days';
+    const maxAmount = unit === 'hours' ? 8760 : 3650;
+    const amount = Math.round(Number(raw.amount));
+    if (!Number.isFinite(amount) || amount < 1 || amount > maxAmount) return null;
+    return {
+      mode,
+      amount,
+      unit,
+      includeNever: mode === 'older' ? raw.includeNever !== false : false
+    };
+  };
+
   const sanitizeExcludedStages = (raw) =>
     Array.isArray(raw)
       ? Array.from(
@@ -1467,12 +1484,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     (async () => {
       const { settings } = await getEffectiveSettings();
-      const excludedStages = sanitizeExcludedStages(message.excludedStages);
-      const stageExclusions = sanitizeLegacyExclusions(message.stageExclusions);
+      const excludedStages =
+        message.excludedStages !== undefined ? sanitizeExcludedStages(message.excludedStages) : undefined;
+      const stageExclusions =
+        message.stageExclusions !== undefined ? sanitizeLegacyExclusions(message.stageExclusions) : undefined;
+      const lastAttemptFilter =
+        message.lastAttemptFilter !== undefined
+          ? sanitizeLastAttemptFilter(message.lastAttemptFilter)
+          : undefined;
       const hasAnyStage =
         (Array.isArray(excludedStages) && excludedStages.length > 0) ||
-        Boolean(stageExclusions && (stageExclusions.dead || stageExclusions.delivered || stageExclusions.snoozed));
-      // Always allow empty-exclusion cleanup ([]) so disabling Stage Filter or managed policy can tear down active hooks.
+        Boolean(stageExclusions && (stageExclusions.dead || stageExclusions.delivered || stageExclusions.snoozed)) ||
+        Boolean(lastAttemptFilter);
+      // Always allow empty-exclusion cleanup ([], null) so disabling Stage Filter or managed policy can tear down active hooks.
       if (settings.disableFilterPresets && hasAnyStage) {
         return { ok: false, error: 'Stage filters are disabled by your organization.' };
       }
@@ -1487,8 +1511,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           {
             action: 'set-stage-exclusions',
             viewType: message.viewType === 'appointments' ? 'appointments' : 'leads',
-            excludedStages,
-            stageExclusions,
+            ...(excludedStages !== undefined ? { excludedStages } : {}),
+            ...(stageExclusions !== undefined ? { stageExclusions } : {}),
+            ...(lastAttemptFilter !== undefined ? { lastAttemptFilter } : {}),
             refresh: message.refresh !== false
           }
         ]
@@ -1525,6 +1550,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         settings.enableStageFilter && message.stageExclusions !== undefined
           ? sanitizeLegacyExclusions(message.stageExclusions)
           : undefined;
+      const lastAttemptFilter =
+        settings.enableStageFilter && message.lastAttemptFilter !== undefined
+          ? sanitizeLastAttemptFilter(message.lastAttemptFilter)
+          : undefined;
       const rollingDate = sanitizeRollingDate(message.rollingDate);
       const filters = sanitizePipelineFiltersPayload(message.filters);
       const results = await chrome.scripting.executeScript({
@@ -1539,7 +1568,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             rollingDate,
             dateOnly: Boolean(message.dateOnly),
             excludedStages,
-            stageExclusions
+            stageExclusions,
+            lastAttemptFilter
           }
         ]
       });

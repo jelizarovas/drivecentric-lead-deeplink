@@ -174,6 +174,7 @@ export async function executeDriveCentricRequest(request) {
       }
 
       const STAGE_EXCL_SYM = Symbol.for('dcLeadDeeplinkStageExclusionsV1');
+      const LAST_ATTEMPT_SYM = Symbol.for('dcLeadDeeplinkLastAttemptFilterV1');
       const STAGE_PAGER_SYM = Symbol.for('dcLeadDeeplinkStagePagerV1');
       const ORIG_DETAILS_SYM = Symbol.for('dcLeadDeeplinkOrigGetSmartListDetailsV1');
       const OBS_CTOR_SYM = Symbol.for('dcLeadDeeplinkObsCtorV1');
@@ -231,6 +232,63 @@ export async function executeDriveCentricRequest(request) {
         if (item.isSnoozed === true && excludedSet.has('snoozed')) return true;
         const stage = classifyLeadStage(item);
         return excludedSet.has(stage);
+      };
+
+      const normalizeLastAttemptFilter = (raw) => {
+        if (!raw || typeof raw !== 'object') return null;
+        const mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+        if (mode === 'never') return { mode: 'never' };
+        if (mode !== 'older' && mode !== 'within') return null;
+        const unit = raw.unit === 'hours' ? 'hours' : 'days';
+        const maxAmount = unit === 'hours' ? 8760 : 3650;
+        const amount = Math.round(Number(raw.amount));
+        if (!Number.isFinite(amount) || amount < 1 || amount > maxAmount) return null;
+        return {
+          mode,
+          amount,
+          unit,
+          includeNever: mode === 'older' ? raw.includeNever !== false : false
+        };
+      };
+
+      const parseAttemptTimestamp = (raw) => {
+        if (raw === null || raw === undefined || raw === '') return null;
+        if (raw instanceof Date) {
+          const ms = raw.getTime();
+          return Number.isNaN(ms) || ms <= 0 || raw.getUTCFullYear() <= 1900 ? null : ms;
+        }
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+          if (raw <= 0) return null;
+          return raw < 1e12 ? raw * 1000 : raw;
+        }
+        if (typeof raw === 'string') {
+          const trimmed = raw.trim();
+          if (!trimmed || /^0001-01-01/i.test(trimmed)) return null;
+          const d = new Date(trimmed);
+          const ms = d.getTime();
+          return Number.isNaN(ms) || ms <= 0 || d.getUTCFullYear() <= 1900 ? null : ms;
+        }
+        return null;
+      };
+
+      const shouldExcludeByLastAttempt = (item, filter, nowMs) => {
+        if (!filter || !item || typeof item !== 'object') return false;
+        const ts = parseAttemptTimestamp(item.latestAttempt);
+        if (filter.mode === 'never') {
+          return ts !== null;
+        }
+        const unitMs = filter.unit === 'hours' ? 3600000 : 86400000;
+        const cutoffMs = nowMs - filter.amount * unitMs;
+        if (filter.mode === 'older') {
+          if (ts === null) return !filter.includeNever;
+          return ts > cutoffMs;
+        }
+        if (filter.mode === 'within') {
+          if (ts === null) return true;
+          // Exclude bogus future timestamps (allow 60s clock skew).
+          return ts < cutoffMs || ts > nowMs + 60000;
+        }
+        return false;
       };
 
       const STAGE_COUNT_PREFIX_ID = 'dc-stage-count-prefix';
@@ -385,6 +443,23 @@ export async function executeDriveCentricRequest(request) {
             activeFilters.push('appointmentDate');
           }
 
+          const rawAvail = Array.isArray(appointmentFiltersSvc.availableFilters?.items)
+            ? appointmentFiltersSvc.availableFilters.items
+            : [];
+          const availableAppointmentItems = rawAvail
+            .filter((cat) => cat && typeof cat.keyValue === 'string' && Array.isArray(cat.options))
+            .slice(0, 32)
+            .map((cat) => ({
+              keyValue: cat.keyValue,
+              options: cat.options
+                .slice(0, 250)
+                .filter((opt) => opt && typeof opt === 'object')
+                .map((opt) => ({
+                  displayName: typeof opt.displayName === 'string' ? opt.displayName : '',
+                  value: opt.value
+                }))
+            }));
+
           return {
             status: 'ready',
             viewType: 'appointments',
@@ -393,6 +468,7 @@ export async function executeDriveCentricRequest(request) {
               ...(appointmentDate ? { appointmentDate } : {})
             },
             activeFilters,
+            availableAppointmentItems,
             excludedStages: []
           };
         }
@@ -575,15 +651,23 @@ export async function executeDriveCentricRequest(request) {
         return { status: 'unavailable', detail: 'Open Leads or Appointments to use filter presets.' };
       }
 
-      const installStageFilterHook = (svc, excl) => {
-        const excludedStages = normalizeExcludedStages(excl);
-        window[STAGE_EXCL_SYM] = excludedStages;
+      const installStageFilterHook = (svc, excl, lastAttemptArg) => {
+        if (excl !== undefined) {
+          window[STAGE_EXCL_SYM] = normalizeExcludedStages(excl);
+        }
+        if (lastAttemptArg !== undefined) {
+          window[LAST_ATTEMPT_SYM] = normalizeLastAttemptFilter(lastAttemptArg);
+        }
+        const excludedStages = normalizeExcludedStages(window[STAGE_EXCL_SYM]);
+        const lastAttemptFilter = normalizeLastAttemptFilter(window[LAST_ATTEMPT_SYM]);
         window[STAGE_PAGER_SYM] = null;
-        if (excludedStages.length === 0) {
+        if (excludedStages.length === 0 && !lastAttemptFilter) {
           updateStageCountPrefix(null, true);
         }
         const sls = svc.smartListService;
-        if (!sls || typeof sls.getSmartListDetails !== 'function') return excludedStages;
+        if (!sls || typeof sls.getSmartListDetails !== 'function') {
+          return { excludedStages, lastAttemptFilter };
+        }
 
         if (!sls[ORIG_DETAILS_SYM]) {
           sls[ORIG_DETAILS_SYM] = sls.getSmartListDetails;
@@ -594,13 +678,18 @@ export async function executeDriveCentricRequest(request) {
               return sls[ORIG_DETAILS_SYM].apply(this, args);
             }
 
-            const activeExcluded = window[STAGE_EXCL_SYM];
-            if (!Array.isArray(activeExcluded) || activeExcluded.length === 0) {
+            const activeExcluded = Array.isArray(window[STAGE_EXCL_SYM]) ? window[STAGE_EXCL_SYM] : [];
+            const activeAttempt = normalizeLastAttemptFilter(window[LAST_ATTEMPT_SYM]);
+            if (activeExcluded.length === 0 && !activeAttempt) {
               updateStageCountPrefix(null, true);
               return sls[ORIG_DETAILS_SYM].apply(this, args);
             }
 
             const excludedSet = new Set(activeExcluded);
+            const nowMs = Date.now();
+            const isItemExcluded = (item) =>
+              shouldExcludeLeadItem(item, excludedSet) ||
+              shouldExcludeByLastAttempt(item, activeAttempt, nowMs);
             const requestedPage = typeof args[4] === 'number' ? args[4] : 1;
             const requestedSize = typeof args[5] === 'number' && args[5] > 0 ? args[5] : 30;
             const isExportBatch = requestedSize >= 200;
@@ -621,7 +710,7 @@ export async function executeDriveCentricRequest(request) {
                       if (rawCounts instanceof Map) {
                         rawCounts.set(requestedPage, res.items.length);
                       }
-                      const filtered = res.items.filter((item) => !shouldExcludeLeadItem(item, excludedSet));
+                      const filtered = res.items.filter((item) => !isItemExcluded(item));
                       subscriber.next({ ...res, items: filtered });
                     } else {
                       subscriber.next(res);
@@ -642,9 +731,9 @@ export async function executeDriveCentricRequest(request) {
             const targetSize = Math.max(requestedSize, 40);
             let queryKey = '';
             try {
-              queryKey = JSON.stringify([args[0], args[1], args[2], args[3], activeExcluded]);
+              queryKey = JSON.stringify([args[0], args[1], args[2], args[3], activeExcluded, activeAttempt]);
             } catch {
-              queryKey = String(args[1] || '') + '|' + activeExcluded.join(',');
+              queryKey = String(args[1] || '') + '|' + activeExcluded.join(',') + '|' + (activeAttempt?.mode || '');
             }
 
             let ObservableCtor = sls[OBS_CTOR_SYM];
@@ -779,7 +868,7 @@ export async function executeDriveCentricRequest(request) {
                     if (rawItems.length < fetchSize) {
                       pager.exhausted = true;
                     }
-                    const matching = rawItems.filter((item) => !shouldExcludeLeadItem(item, excludedSet));
+                    const matching = rawItems.filter((item) => !isItemExcluded(item));
                     pager.matchedTotal += matching.length;
                     for (const item of matching) {
                       if (collected.length < targetSize) {
@@ -823,7 +912,7 @@ export async function executeDriveCentricRequest(request) {
             });
           };
         }
-        return excludedStages;
+        return { excludedStages, lastAttemptFilter };
       };
 
       const formatLocalIsoOffset = (date) => {
@@ -869,13 +958,18 @@ export async function executeDriveCentricRequest(request) {
             settled = true;
             window.clearTimeout(timer);
             sub?.unsubscribe?.();
-            resolve(st?.pipelineViewFilters?.appliedFilters || null);
+            resolve({
+              appliedFilters: st?.pipelineViewFilters?.appliedFilters || null,
+              availableFilters: st?.pipelineViewFilters?.availableFilters?.filters || null
+            });
           });
           if (settled) sub?.unsubscribe?.();
         });
 
       if (getPipelineFilters) {
-        const applied = await readCurrentStoreFilters();
+        const storeSnap = await readCurrentStoreFilters();
+        const applied = storeSnap?.appliedFilters || null;
+        const rawAvail = storeSnap?.availableFilters || null;
         const hasActiveList = Array.isArray(applied?.activeFilters);
         const safeActiveFilters = hasActiveList
           ? JSON.parse(JSON.stringify(applied.activeFilters))
@@ -893,58 +987,157 @@ export async function executeDriveCentricRequest(request) {
             }
           }
         }
+        const safeAvailable = {};
+        if (rawAvail && typeof rawAvail === 'object') {
+          const availKeys = [
+            'users',
+            'stores',
+            'teams',
+            'sources',
+            'makes',
+            'models',
+            'years',
+            'vehicleStatuses',
+            'tags',
+            'customerTags',
+            'mileages'
+          ];
+          for (const k of availKeys) {
+            if (Array.isArray(rawAvail[k])) {
+              safeAvailable[k] = JSON.parse(JSON.stringify(rawAvail[k].slice(0, 250)));
+            }
+          }
+          // Merge full user roster from rawAvail.allUsers (availableFilters.users is filtered to current results).
+          const allUsersRaw = rawAvail.allUsers;
+          if (allUsersRaw && typeof allUsersRaw === 'object') {
+            const extraUsers = [];
+            const pushUser = (u) => {
+              if (!u || typeof u !== 'object') return;
+              const uid = u.userId ?? u.id;
+              if (uid === undefined || uid === null || uid === '') return;
+              extraUsers.push({
+                userId: uid,
+                displayName: u.displayName || u.fullName || u.name || String(uid),
+                totalCount: u.totalCount ?? null
+              });
+            };
+            if (Array.isArray(allUsersRaw)) {
+              for (const u of allUsersRaw) pushUser(u);
+            } else {
+              for (const val of Object.values(allUsersRaw)) {
+                if (Array.isArray(val)) {
+                  for (const u of val) pushUser(u);
+                } else if (val && typeof val === 'object') {
+                  pushUser(val);
+                }
+              }
+            }
+            if (extraUsers.length > 0) {
+              const seenIds = new Set();
+              const mergedUsers = [];
+              for (const u of [...(safeAvailable.users || []), ...extraUsers]) {
+                const key = String(u?.userId ?? u?.id ?? '').toLowerCase();
+                if (!key || seenIds.has(key)) continue;
+                seenIds.add(key);
+                mergedUsers.push(u);
+                if (mergedUsers.length >= 500) break;
+              }
+              try {
+                safeAvailable.users = JSON.parse(JSON.stringify(mergedUsers));
+              } catch {
+                // Keep existing safeAvailable.users if serialization fails.
+              }
+            }
+          }
+        }
         return {
           status: 'ready',
           filters: safeFilters,
           activeFilters: safeActiveFilters,
-          excludedStages: leadsDataSvc ? normalizeExcludedStages(window[STAGE_EXCL_SYM]) : []
+          availableFilters: safeAvailable,
+          excludedStages: leadsDataSvc ? normalizeExcludedStages(window[STAGE_EXCL_SYM]) : [],
+          lastAttemptFilter: leadsDataSvc ? normalizeLastAttemptFilter(window[LAST_ATTEMPT_SYM]) : null
         };
       }
 
       const triggerLeadsTableReload = () => {
         let triggered = false;
+        const seenServices = new Set();
         for (const testability of testabilities) {
           const records = testability?._destroyRef?.records;
           if (!records || typeof records.values !== 'function' || records.size > 4096) continue;
           for (const record of records.values()) {
             const val = record?.value;
-            if (!val || typeof val !== 'object') continue;
+            if (!val || typeof val !== 'object' || seenServices.has(val)) continue;
             // DriveCentric TableRefreshService: refreshTable() -> refreshSubject$.next() -> tableService.reloadPage() + scrollToTop()
+            const hasLiveObserver = (subj) => {
+              if (!subj || typeof subj !== 'object') return false;
+              if (typeof subj.observed === 'boolean') return subj.observed;
+              if (Array.isArray(subj.observers)) return subj.observers.length > 0;
+              return true;
+            };
             if (typeof val.refreshTable === 'function' && val.refresh$ && val.reload$) {
-              val.refreshTable();
-              triggered = true;
-              break;
-            }
-            if (val.refreshSubject$ && typeof val.refreshSubject$.next === 'function' && val.reload$) {
-              val.refreshSubject$.next();
-              triggered = true;
-              break;
+              seenServices.add(val);
+              if (val.refreshSubject$ && !hasLiveObserver(val.refreshSubject$)) continue;
+              try {
+                val.refreshTable();
+                triggered = true;
+              } catch {
+                // Ignore stale/destroyed service instances.
+              }
+            } else if (val.refreshSubject$ && typeof val.refreshSubject$.next === 'function' && val.reload$) {
+              seenServices.add(val);
+              if (!hasLiveObserver(val.refreshSubject$)) continue;
+              try {
+                val.refreshSubject$.next();
+                triggered = true;
+              } catch {
+                // Ignore stale/destroyed service instances.
+              }
             }
           }
-          if (triggered) break;
         }
         if (!triggered && typeof pipelineStore?.dispatch === 'function') {
-          pipelineStore.dispatch({
-            type: '[PipelineView Applied Filters] Filters has changed event'
-          });
+          try {
+            pipelineStore.dispatch({
+              type: '[PipelineView Applied Filters] Filters has changed event'
+            });
+            triggered = true;
+          } catch {
+            // Ignore store dispatch errors if route is transitioning.
+          }
         }
         return triggered;
       };
 
       if (setStageExclusions) {
-        const excludedStages = installStageFilterHook(
+        const { excludedStages, lastAttemptFilter } = installStageFilterHook(
           leadsDataSvc,
-          request?.excludedStages ?? request?.stageExclusions
+          request?.excludedStages !== undefined || request?.stageExclusions !== undefined
+            ? request?.excludedStages ?? request?.stageExclusions
+            : undefined,
+          request?.lastAttemptFilter !== undefined ? request.lastAttemptFilter : undefined
         );
         if (request?.refresh !== false) {
           triggerLeadsTableReload();
         }
-        return { status: 'ready', excludedStages };
+        return { status: 'ready', excludedStages, lastAttemptFilter };
       }
 
       if (applyPipelineFilters) {
-        if (leadsDataSvc && (request?.excludedStages !== undefined || request?.stageExclusions !== undefined)) {
-          installStageFilterHook(leadsDataSvc, request?.excludedStages ?? request?.stageExclusions);
+        if (
+          leadsDataSvc &&
+          (request?.excludedStages !== undefined ||
+            request?.stageExclusions !== undefined ||
+            request?.lastAttemptFilter !== undefined)
+        ) {
+          installStageFilterHook(
+            leadsDataSvc,
+            request?.excludedStages !== undefined || request?.stageExclusions !== undefined
+              ? request?.excludedStages ?? request?.stageExclusions
+              : undefined,
+            request?.lastAttemptFilter !== undefined ? request.lastAttemptFilter : undefined
+          );
         }
 
         const dispatch = (action) => {

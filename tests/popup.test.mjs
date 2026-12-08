@@ -167,7 +167,7 @@ test('filter presets & data-layer stage exclusions: Tier-2 sender guards, RxJS O
   for (const type of ['DC_GET_PIPELINE_FILTERS', 'DC_SET_STAGE_EXCLUSIONS', 'DC_APPLY_PIPELINE_FILTERS']) {
     const idx = bgJs.indexOf(`message.type === '${type}'`);
     assert.ok(idx !== -1, `background.js must handle ${type}`);
-    const slice = bgJs.slice(idx, idx + 1000);
+    const slice = bgJs.slice(idx, idx + 1400);
     assert.match(slice, /isDriveCentricTopFrameSender\(sender\)/, `${type} must require DriveCentric top-frame sender`);
     assert.match(slice, /settings\.disableFilterPresets/, `${type} must honor managed disableFilterPresets policy`);
   }
@@ -341,9 +341,13 @@ test('v0.2.3 features: default-off Tools toggles, sync persistence, Appointments
   assert.match(bridgeJs, /moveOrInsertSelectedColumn/);
   assert.match(bridgeJs, /is-remove-target/);
 
-  // Appointments presets and dynamic rolling dates
+  // Appointments presets, Last Attempt filter, and dynamic rolling dates
   assert.match(openerJs, /clampMonthsAgo/);
+  assert.match(openerJs, /dcLeadDeeplinkLastAttemptFilterV1/);
+  assert.match(openerJs, /shouldExcludeByLastAttempt/);
   assert.match(bgJs, /sanitizeRollingDate/);
+  assert.match(bgJs, /sanitizeLastAttemptFilter/);
   assert.match(bridgeJs, /dcAppointmentFilterPresetsV1/);
+  assert.match(bridgeJs, /dcLastAttemptFilterV1/);
   assert.match(bridgeJs, /areaName === 'managed'/);
 });

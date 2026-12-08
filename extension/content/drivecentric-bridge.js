@@ -11,12 +11,16 @@
   const STAGE_PILL_ID = 'dc-stage-filter-pill';
   const STAGE_POPOVER_ID = 'dc-stage-filter-popover';
   const ADD_FILTER_STAGE_ITEM_ID = 'dc-add-filter-stage-item';
+  const LAST_ATTEMPT_PILL_ID = 'dc-last-attempt-pill';
+  const LAST_ATTEMPT_POPOVER_ID = 'dc-last-attempt-popover';
+  const ADD_FILTER_ATTEMPT_ITEM_ID = 'dc-add-filter-attempt-item';
   const STORAGE_KEY = 'dcExportFieldConfigV3';
   const LEGACY_STORAGE_KEY = 'dcExportFieldConfigV2';
   const PRESETS_STORAGE_KEY = 'dcFilterPresetsV1';
   const APPT_PRESETS_STORAGE_KEY = 'dcAppointmentFilterPresetsV1';
   const STAGE_EXCLUSIONS_STORAGE_KEY = 'dcStageExclusionsV1';
   const APPT_STAGE_EXCLUSIONS_STORAGE_KEY = 'dcApptStageExclusionsV1';
+  const LAST_ATTEMPT_STORAGE_KEY = 'dcLastAttemptFilterV1';
   const BRIDGE_VERSION = (() => {
     try {
       return chrome.runtime?.getManifest?.()?.version || '0.2.0';
@@ -277,12 +281,43 @@
     savedFilterPresetsByView[scope] = Array.isArray(list) ? list : [];
   };
   let activeExcludedStagesByView = { leads: [], appointments: [] };
+  let activeLastAttemptFilter = null;
   let stageExclusionsSyncedByView = { leads: false, appointments: false };
   const getActiveExcludedStages = (scope = getPresetsScope()) =>
     activeExcludedStagesByView[scope] || [];
   const setActiveExcludedStages = (list, scope = getPresetsScope()) => {
     activeExcludedStagesByView[scope] = normalizeExcludedStages(list);
   };
+
+  function normalizeLastAttemptFilter(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+    if (mode === 'never') return { mode: 'never' };
+    if (mode !== 'older' && mode !== 'within') return null;
+    const unit = raw.unit === 'hours' ? 'hours' : 'days';
+    const maxAmount = unit === 'hours' ? 8760 : 3650;
+    const amount = Math.round(Number(raw.amount));
+    if (!Number.isFinite(amount) || amount < 1 || amount > maxAmount) return null;
+    return {
+      mode,
+      amount,
+      unit,
+      includeNever: mode === 'older' ? raw.includeNever !== false : false
+    };
+  }
+
+  function formatLastAttemptLabel(filter = activeLastAttemptFilter) {
+    const clean = normalizeLastAttemptFilter(filter);
+    if (!clean) return '';
+    if (clean.mode === 'never') return 'Never attempted';
+    const unitShort = clean.unit === 'hours' ? 'h' : 'd';
+    if (clean.mode === 'older') {
+      return clean.unit === 'hours'
+        ? `${clean.amount}h+ ago`
+        : `${clean.amount}+ ${clean.amount === 1 ? 'day' : 'days'} ago`;
+    }
+    return `Within ${clean.amount}${unitShort}`;
+  }
 
   function normalizeExcludedStages(raw) {
     const set = new Set();
@@ -352,6 +387,7 @@
         activeFilters: Array.isArray(p.activeFilters) ? p.activeFilters.slice(0, 32) : undefined,
         rollingDate: typeof p.rollingDate === 'string' ? p.rollingDate : 'keep',
         excludedStages: normalizeExcludedStages(p.excludedStages ?? p.stageExclusions),
+        lastAttemptFilter: normalizeLastAttemptFilter(p.lastAttemptFilter),
         hiddenInMenu: Boolean(p.hiddenInMenu),
         createdAt: typeof p.createdAt === 'string' ? p.createdAt : new Date().toISOString()
       });
@@ -369,7 +405,8 @@
         PRESETS_STORAGE_KEY,
         APPT_PRESETS_STORAGE_KEY,
         STAGE_EXCLUSIONS_STORAGE_KEY,
-        APPT_STAGE_EXCLUSIONS_STORAGE_KEY
+        APPT_STAGE_EXCLUSIONS_STORAGE_KEY,
+        LAST_ATTEMPT_STORAGE_KEY
       ]);
       const v3 = data?.[STORAGE_KEY];
       const legacy = data?.[LEGACY_STORAGE_KEY];
@@ -385,6 +422,7 @@
         leads: normalizeExcludedStages(data?.[STAGE_EXCLUSIONS_STORAGE_KEY]),
         appointments: normalizeExcludedStages(data?.[APPT_STAGE_EXCLUSIONS_STORAGE_KEY])
       };
+      activeLastAttemptFilter = normalizeLastAttemptFilter(data?.[LAST_ATTEMPT_STORAGE_KEY]);
     } catch {
       exportConfigs = {
         leads: getDefaultConfig('leads'),
@@ -392,6 +430,7 @@
       };
       savedFilterPresetsByView = { leads: [], appointments: [] };
       activeExcludedStagesByView = { leads: [], appointments: [] };
+      activeLastAttemptFilter = null;
     }
   }
 
@@ -425,6 +464,18 @@
         scope === 'appointments' ? APPT_STAGE_EXCLUSIONS_STORAGE_KEY : STAGE_EXCLUSIONS_STORAGE_KEY;
       await chrome.storage.local.set({
         [storageKey]: { excludedStages: getActiveExcludedStages(scope) }
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function saveLastAttemptFilter() {
+    if (!hasValidRuntime() || !chrome.storage?.local) return false;
+    try {
+      await chrome.storage.local.set({
+        [LAST_ATTEMPT_STORAGE_KEY]: activeLastAttemptFilter
       });
       return true;
     } catch {
@@ -1280,6 +1331,7 @@
     const presetsBackdrop = document.getElementById(PRESETS_MODAL_ID);
     if (presetsBackdrop) presetsBackdrop.remove();
     closeStagePopover();
+    closeLastAttemptPopover();
     closePresetsPopover();
   }
 
@@ -2238,7 +2290,10 @@
   }
 
   function syncPillMetricsFromSibling(pill) {
-    const sib = pill?.previousElementSibling;
+    let sib = pill?.previousElementSibling;
+    while (sib && (sib.id === STAGE_PILL_ID || sib.id === LAST_ATTEMPT_PILL_ID)) {
+      sib = sib.previousElementSibling;
+    }
     if (!sib) return;
     const targetBtn = sib.matches?.('button, [role="button"]')
       ? sib
@@ -2460,6 +2515,350 @@
     document.body.appendChild(pop);
   }
 
+  let activeAttemptPopoverCleanup = null;
+
+  function closeLastAttemptPopover() {
+    if (activeAttemptPopoverCleanup) {
+      const fn = activeAttemptPopoverCleanup;
+      activeAttemptPopoverCleanup = null;
+      fn();
+    }
+    const existing = document.getElementById(LAST_ATTEMPT_POPOVER_ID);
+    if (existing) existing.remove();
+  }
+
+  async function applyLastAttemptFilterToPage(nextFilter, { refresh = true, silent = false } = {}) {
+    if (!hasValidRuntime()) {
+      if (!silent) showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
+      return false;
+    }
+    const prevFilter = activeLastAttemptFilter ? { ...activeLastAttemptFilter } : null;
+    const cleanNext = normalizeLastAttemptFilter(nextFilter);
+    activeLastAttemptFilter = cleanNext;
+    syncLastAttemptFilterPill();
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'DC_SET_STAGE_EXCLUSIONS',
+        viewType: 'leads',
+        lastAttemptFilter: cleanNext,
+        refresh
+      });
+      if (!res?.ok) {
+        activeLastAttemptFilter = prevFilter;
+        syncLastAttemptFilterPill();
+        if (!silent) showBanner(res?.error || 'Could not update Last Attempt filter.', 'warn');
+        return false;
+      }
+      const saved = await saveLastAttemptFilter();
+      if (!saved && !silent) {
+        showBanner('Applied Last Attempt filter, but could not save to browser storage.', 'warn');
+      } else if (!silent) {
+        showBanner(
+          cleanNext
+            ? `Filtered Last Attempt: ${formatLastAttemptLabel(cleanNext)}.`
+            : 'Cleared Last Attempt filter.',
+          'success',
+          { durationMs: 3200 }
+        );
+      }
+      startBoundedMountWatch();
+      return true;
+    } catch {
+      activeLastAttemptFilter = prevFilter;
+      syncLastAttemptFilterPill();
+      if (!silent) showBanner('Could not reach DriveCentric tab — refresh to reconnect.', 'warn');
+      return false;
+    }
+  }
+
+  function openLastAttemptPopover(anchorEl) {
+    if (document.getElementById(LAST_ATTEMPT_POPOVER_ID)) {
+      closeLastAttemptPopover();
+      return;
+    }
+    closeModal();
+    closeStagePopover();
+    closePresetsPopover();
+    closeLastAttemptPopover();
+    ensureButtonStyles();
+
+    const rect = anchorEl.getBoundingClientRect();
+    const popWidth = 300;
+    const topPx = Math.round(rect.bottom + 8);
+    const leftPx = Math.max(12, Math.min(Math.round(rect.left), window.innerWidth - popWidth - 12));
+
+    const pop = document.createElement('div');
+    pop.id = LAST_ATTEMPT_POPOVER_ID;
+    pop.className = 'dc-attempt-popover';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Filter by Last Attempt');
+    pop.style.top = `${topPx}px`;
+    pop.style.left = `${leftPx}px`;
+
+    const init = activeLastAttemptFilter || { mode: 'older', amount: 3, unit: 'days', includeNever: true };
+    let draftMode = init.mode || 'older';
+    let draftAmount = init.amount || 3;
+    let draftUnit = init.unit || 'days';
+    let draftIncludeNever = init.includeNever !== false;
+
+    const header = document.createElement('div');
+    header.className = 'dc-stage-pop-header';
+    const title = document.createElement('span');
+    title.textContent = 'Last Attempt';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'dc-stage-pop-x';
+    closeBtn.textContent = '✕';
+    closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.addEventListener('click', () => closeLastAttemptPopover());
+    header.append(title, closeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'dc-attempt-pop-body';
+
+    const modeRow = document.createElement('div');
+    modeRow.className = 'dc-attempt-modes';
+    const modeBtns = new Map();
+    for (const [val, lbl] of [
+      ['older', 'Older than'],
+      ['within', 'Within last'],
+      ['never', 'Never']
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'dc-attempt-mode-btn';
+      b.textContent = lbl;
+      b.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        draftMode = val;
+        syncDraftUi();
+      });
+      modeBtns.set(val, b);
+      modeRow.appendChild(b);
+    }
+
+    const presetsRow = document.createElement('div');
+    presetsRow.className = 'dc-attempt-chips';
+    const quickChips = [
+      { amount: 24, unit: 'hours', label: '24h' },
+      { amount: 3, unit: 'days', label: '3d' },
+      { amount: 7, unit: 'days', label: '7d' },
+      { amount: 14, unit: 'days', label: '14d' },
+      { amount: 30, unit: 'days', label: '30d' }
+    ];
+    const chipEls = [];
+    for (const q of quickChips) {
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.className = 'dc-attempt-chip';
+      c.textContent = q.label;
+      c.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        draftAmount = q.amount;
+        draftUnit = q.unit;
+        amountInput.value = String(draftAmount);
+        unitSelect.value = draftUnit;
+        syncDraftUi();
+      });
+      chipEls.push({ el: c, ...q });
+      presetsRow.appendChild(c);
+    }
+
+    const customRow = document.createElement('div');
+    customRow.className = 'dc-attempt-custom';
+    const amountInput = document.createElement('input');
+    amountInput.type = 'number';
+    amountInput.min = '1';
+    amountInput.max = '3650';
+    amountInput.value = String(draftAmount);
+    amountInput.setAttribute('aria-label', 'Time amount');
+    amountInput.addEventListener('input', () => {
+      const parsed = Math.round(Number(amountInput.value));
+      if (Number.isFinite(parsed) && parsed >= 1) draftAmount = parsed;
+      syncChipHighlight();
+    });
+    const unitSelect = document.createElement('select');
+    unitSelect.setAttribute('aria-label', 'Time unit');
+    for (const [val, lbl] of [
+      ['days', 'days'],
+      ['hours', 'hours']
+    ]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = lbl;
+      unitSelect.appendChild(opt);
+    }
+    unitSelect.value = draftUnit;
+    unitSelect.addEventListener('change', () => {
+      draftUnit = unitSelect.value === 'hours' ? 'hours' : 'days';
+      syncChipHighlight();
+    });
+    customRow.append(amountInput, unitSelect);
+
+    const includeNeverLabel = document.createElement('label');
+    includeNeverLabel.className = 'dc-attempt-check';
+    const includeNeverCb = document.createElement('input');
+    includeNeverCb.type = 'checkbox';
+    includeNeverCb.checked = draftIncludeNever;
+    includeNeverCb.addEventListener('change', () => {
+      draftIncludeNever = includeNeverCb.checked;
+    });
+    const includeNeverTxt = document.createElement('span');
+    includeNeverTxt.textContent = 'Include never attempted';
+    includeNeverLabel.append(includeNeverCb, includeNeverTxt);
+
+    const neverHint = document.createElement('div');
+    neverHint.className = 'dc-attempt-hint';
+    neverHint.textContent = 'Shows only leads with no recorded attempt yet.';
+
+    const syncChipHighlight = () => {
+      for (const c of chipEls) {
+        c.el.classList.toggle('is-active', c.amount === draftAmount && c.unit === draftUnit);
+      }
+    };
+
+    const syncDraftUi = () => {
+      for (const [val, b] of modeBtns.entries()) {
+        b.classList.toggle('is-active', val === draftMode);
+      }
+      const isNever = draftMode === 'never';
+      presetsRow.hidden = isNever;
+      customRow.hidden = isNever;
+      includeNeverLabel.hidden = draftMode !== 'older';
+      neverHint.hidden = !isNever;
+      syncChipHighlight();
+    };
+
+    syncDraftUi();
+    body.append(modeRow, presetsRow, customRow, includeNeverLabel, neverHint);
+
+    const footer = document.createElement('div');
+    footer.className = 'dc-stage-pop-footer';
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'dc-stage-pop-sec';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      closeLastAttemptPopover();
+      await applyLastAttemptFilterToPage(null, { refresh: true });
+    });
+
+    const applyBtn = document.createElement('button');
+    applyBtn.type = 'button';
+    applyBtn.className = 'dc-stage-pop-pri';
+    applyBtn.textContent = 'Apply';
+    applyBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      const next =
+        draftMode === 'never'
+          ? { mode: 'never' }
+          : normalizeLastAttemptFilter({
+              mode: draftMode,
+              amount: Number(amountInput.value),
+              unit: unitSelect.value,
+              includeNever: draftIncludeNever
+            });
+      if (!next) {
+        amountInput.focus();
+        return;
+      }
+      closeLastAttemptPopover();
+      await applyLastAttemptFilterToPage(next, { refresh: true });
+    });
+
+    footer.append(clearBtn, applyBtn);
+    pop.append(header, body, footer);
+
+    const onOutside = (e) => {
+      if (!pop.contains(e.target) && !anchorEl.contains(e.target)) {
+        closeLastAttemptPopover();
+      }
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeLastAttemptPopover();
+      }
+    };
+    const timer = window.setTimeout(() => {
+      document.addEventListener('mousedown', onOutside, true);
+    }, 0);
+    document.addEventListener('keydown', onEsc, true);
+    activeAttemptPopoverCleanup = () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('mousedown', onOutside, true);
+      document.removeEventListener('keydown', onEsc, true);
+    };
+
+    document.body.appendChild(pop);
+  }
+
+  function syncLastAttemptFilterPill() {
+    const existing = document.getElementById(LAST_ATTEMPT_PILL_ID);
+    const isLeads = getCurrentViewType() === 'leads';
+    const clean = normalizeLastAttemptFilter(activeLastAttemptFilter);
+
+    if (!featureFlags.enableStageFilter || !isLeads || !clean) {
+      if (existing) existing.remove();
+      closeLastAttemptPopover();
+      return;
+    }
+
+    const labelText = `Last Attempt: ${formatLastAttemptLabel(clean)}`;
+    if (existing && existing.isConnected && existing.dataset.dcBridgeInstance === BRIDGE_INSTANCE_ID) {
+      const lbl = existing.querySelector('.dc-stage-pill-label');
+      if (lbl) lbl.textContent = labelText;
+      return;
+    }
+    if (existing) existing.remove();
+
+    const addFilterAnchor = findAddFilterAnchor();
+    if (!addFilterAnchor || !addFilterAnchor.parentElement) return;
+
+    ensureButtonStyles();
+
+    const pill = document.createElement('div');
+    pill.id = LAST_ATTEMPT_PILL_ID;
+    pill.className = 'dc-custom-filter-pill';
+    pill.dataset.dcBridgeVersion = BRIDGE_VERSION;
+    pill.dataset.dcBridgeInstance = BRIDGE_INSTANCE_ID;
+
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = 'dc-stage-pill-main';
+
+    const lbl = document.createElement('span');
+    lbl.className = 'dc-stage-pill-label';
+    lbl.textContent = labelText;
+    mainBtn.appendChild(lbl);
+
+    mainBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openLastAttemptPopover(pill);
+    });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'dc-stage-pill-clear';
+    clearBtn.setAttribute('aria-label', 'Clear Last Attempt filter');
+    clearBtn.appendChild(createSvgIcon(FA_CIRCLE_XMARK_D, '0 0 512 512'));
+    clearBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeLastAttemptPopover();
+      await applyLastAttemptFilterToPage(null, { refresh: true });
+    });
+
+    pill.append(mainBtn, clearBtn);
+    addFilterAnchor.parentElement.insertBefore(pill, addFilterAnchor);
+    syncPillMetricsFromSibling(pill);
+  }
+
   function syncStageFilterPill() {
     const existing = document.getElementById(STAGE_PILL_ID);
     const isLeads = getCurrentViewType() === 'leads';
@@ -2577,6 +2976,49 @@
 
       // Place cleanly below cdk-virtual-scroll-viewport so Angular virtual scroll never touches it.
       list.appendChild(item);
+
+      if (!list.querySelector(`#${ADD_FILTER_ATTEMPT_ITEM_ID}`)) {
+        const attemptItem = document.createElement('button');
+        attemptItem.id = ADD_FILTER_ATTEMPT_ITEM_ID;
+        attemptItem.type = 'button';
+        attemptItem.className = 'dc-add-filter-stage-item';
+
+        const attemptName = document.createElement('span');
+        attemptName.textContent = 'Last Attempt';
+        attemptItem.appendChild(attemptName);
+
+        if (siblingItem) {
+          const sStyle = window.getComputedStyle(siblingItem);
+          if (sStyle.fontSize) attemptItem.style.setProperty('font-size', sStyle.fontSize, 'important');
+          if (sStyle.fontWeight) attemptItem.style.setProperty('font-weight', sStyle.fontWeight, 'important');
+          const sHeight = Math.round(siblingItem.getBoundingClientRect().height);
+          if (sHeight >= 32 && sHeight <= 56) attemptItem.style.height = `${sHeight}px`;
+        }
+
+        attemptItem.addEventListener('click', (e) => {
+          if (!e.isTrusted) return;
+          e.preventDefault();
+          e.stopPropagation();
+
+          const anchorEl = document.getElementById(LAST_ATTEMPT_PILL_ID) || findAddFilterAnchor();
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          const addBtn = findAddFilterAnchor();
+          if (addBtn && list.isConnected) {
+            try {
+              addBtn.click();
+            } catch {
+              // ignore
+            }
+          }
+          window.setTimeout(() => {
+            const targetAnchor =
+              document.getElementById(LAST_ATTEMPT_PILL_ID) || anchorEl || findAddFilterAnchor();
+            if (targetAnchor) openLastAttemptPopover(targetAnchor);
+          }, 40);
+        });
+
+        list.appendChild(attemptItem);
+      }
       return true;
     }
     return false;
@@ -2591,7 +3033,7 @@
       const btn = target.closest('button, [role="button"]');
       if (!btn || btn.children.length > 3) return;
       const label = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-      if (/^clear\s+all$/i.test(label) && countActiveStageExclusions() > 0) {
+      if (/^clear\s+all$/i.test(label) && (countActiveStageExclusions() > 0 || activeLastAttemptFilter)) {
         if (getCurrentViewType() !== 'leads') return;
         const addFilter = findAddFilterAnchor();
         if (addFilter) {
@@ -2600,7 +3042,8 @@
           if (Math.abs(btnTop - addTop) > 80) return;
         }
         closeStagePopover();
-        applyStageExclusionsToPage([], { refresh: true, silent: true });
+        closeLastAttemptPopover();
+        applyStageExclusionsToPage([], { refresh: true, silent: true, clearLastAttempt: true });
         return;
       }
       if (!/^\+?\s*add\s+filter$/i.test(label)) return;
@@ -2661,32 +3104,55 @@
     return tags;
   }
 
-  async function applyStageExclusionsToPage(nextExcluded, { refresh = true, silent = false } = {}) {
+  async function applyStageExclusionsToPage(
+    nextExcluded,
+    { refresh = true, silent = false, clearLastAttempt = false, lastAttemptFilter } = {}
+  ) {
     if (!hasValidRuntime()) {
       if (!silent) showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
       return false;
     }
     const scope = getPresetsScope();
     const prevExcluded = [...getActiveExcludedStages(scope)];
+    const prevLastAttempt = activeLastAttemptFilter ? { ...activeLastAttemptFilter } : null;
     const cleanNext = normalizeExcludedStages(nextExcluded);
     setActiveExcludedStages(cleanNext, scope);
+    if (clearLastAttempt) {
+      activeLastAttemptFilter = null;
+    } else if (lastAttemptFilter !== undefined) {
+      activeLastAttemptFilter = normalizeLastAttemptFilter(lastAttemptFilter);
+    }
     updatePresetsButtonLabel();
     syncStageFilterPill();
+    syncLastAttemptFilterPill();
     try {
-      const res = await chrome.runtime.sendMessage({
+      const payload = {
         type: 'DC_SET_STAGE_EXCLUSIONS',
         viewType: scope,
         excludedStages: cleanNext,
         refresh
-      });
+      };
+      if (clearLastAttempt) {
+        payload.lastAttemptFilter = null;
+      } else if (lastAttemptFilter !== undefined) {
+        payload.lastAttemptFilter = normalizeLastAttemptFilter(lastAttemptFilter);
+      }
+      const res = await chrome.runtime.sendMessage(payload);
       if (!res?.ok) {
         setActiveExcludedStages(prevExcluded, scope);
+        if (clearLastAttempt || lastAttemptFilter !== undefined) {
+          activeLastAttemptFilter = prevLastAttempt;
+        }
         updatePresetsButtonLabel();
         syncStageFilterPill();
+        syncLastAttemptFilterPill();
         if (!silent) showBanner(res?.error || 'Could not update stage filters.', 'warn');
         return false;
       }
       const saved = await saveStageExclusions(scope);
+      if (clearLastAttempt || lastAttemptFilter !== undefined) {
+        await saveLastAttemptFilter();
+      }
       if (!saved && !silent) {
         showBanner('Applied stage filter, but could not save to browser storage.', 'warn');
       } else if (!silent) {
@@ -2703,8 +3169,12 @@
       return true;
     } catch {
       setActiveExcludedStages(prevExcluded, scope);
+      if (clearLastAttempt || lastAttemptFilter !== undefined) {
+        activeLastAttemptFilter = prevLastAttempt;
+      }
       updatePresetsButtonLabel();
       syncStageFilterPill();
+      syncLastAttemptFilterPill();
       if (!silent) showBanner('Could not reach DriveCentric tab — refresh to reconnect.', 'warn');
       return false;
     }
@@ -2721,6 +3191,10 @@
       const presetExcluded = featureFlags.enableStageFilter
         ? normalizeExcludedStages(preset.excludedStages ?? preset.stageExclusions)
         : undefined;
+      const presetLastAttempt =
+        isLeadsView && featureFlags.enableStageFilter
+          ? normalizeLastAttemptFilter(preset.lastAttemptFilter)
+          : undefined;
       const rawFilters = preset.filters && typeof preset.filters === 'object' ? preset.filters : {};
       const activeList = Array.isArray(preset.activeFilters) ? preset.activeFilters : null;
       const filteredFilters = {};
@@ -2734,7 +3208,8 @@
         viewType: scope,
         filters: isLeadsView ? filteredFilters : rawFilters,
         rollingDate: preset.rollingDate || 'keep',
-        ...(featureFlags.enableStageFilter ? { excludedStages: presetExcluded } : {})
+        ...(featureFlags.enableStageFilter ? { excludedStages: presetExcluded } : {}),
+        ...(isLeadsView && featureFlags.enableStageFilter ? { lastAttemptFilter: presetLastAttempt } : {})
       });
       if (!res?.ok) {
         showBanner(res?.error || 'Could not apply preset.', 'warn');
@@ -2744,6 +3219,11 @@
         setActiveExcludedStages(presetExcluded, scope);
         await saveStageExclusions(scope);
         syncStageFilterPill();
+        if (isLeadsView) {
+          activeLastAttemptFilter = presetLastAttempt || null;
+          await saveLastAttemptFilter();
+          syncLastAttemptFilterPill();
+        }
       }
       updatePresetsButtonLabel();
       startBoundedMountWatch();
@@ -2901,9 +3381,12 @@
         if (!keyValue || opts.length === 0) continue;
         const isUser = /user/i.test(keyValue);
         const first = extractFilterItemLabel(opts[0], { firstNameOnly: isUser, allowNumeric: true });
+        const second = opts.length === 2 ? extractFilterItemLabel(opts[1], { firstNameOnly: isUser, allowNumeric: true }) : '';
         let label;
         if (first && opts.length === 1) {
           label = first;
+        } else if (first && second && opts.length === 2) {
+          label = `${first}, ${second}`;
         } else if (first && opts.length === 2) {
           label = `${first} +1`;
         } else {
@@ -2921,9 +3404,12 @@
     // Users
     if (isKeyActiveInPreset('users', activeList) && Array.isArray(f.users) && f.users.length > 0) {
       const first = extractFilterItemLabel(f.users[0], { firstNameOnly: true });
+      const second = f.users.length === 2 ? extractFilterItemLabel(f.users[1], { firstNameOnly: true }) : '';
       let label;
       if (f.users.length === 1 && first) {
         label = first;
+      } else if (f.users.length === 2 && first && second) {
+        label = `${first}, ${second}`;
       } else if (f.users.length === 2 && first) {
         label = `${first} +1`;
       } else {
@@ -2936,6 +3422,17 @@
     const excl = normalizeExcludedStages(preset?.excludedStages ?? preset?.stageExclusions);
     if (excl.length > 0) {
       rows.push({ key: 'stages', category: 'Stages', icon: 'layers', text: formatPresetStageSummary(excl) });
+    }
+
+    // Last Attempt
+    const lastAttempt = normalizeLastAttemptFilter(preset?.lastAttemptFilter);
+    if (lastAttempt) {
+      rows.push({
+        key: 'lastAttempt',
+        category: 'Last Attempt',
+        icon: 'calendar',
+        text: formatLastAttemptLabel(lastAttempt)
+      });
     }
 
     // Other array filters
@@ -2957,9 +3454,12 @@
       if (!isKeyActiveInPreset(key, activeList)) continue;
       if (!Array.isArray(f[key]) || f[key].length === 0) continue;
       const first = extractFilterItemLabel(f[key][0], { allowNumeric });
+      const second = f[key].length === 2 ? extractFilterItemLabel(f[key][1], { allowNumeric }) : '';
       let label;
       if (first && f[key].length === 1) {
         label = first;
+      } else if (first && second && f[key].length === 2) {
+        label = `${first}, ${second}`;
       } else if (first && f[key].length === 2) {
         label = `${first} +1`;
       } else {
@@ -3015,6 +3515,7 @@
     }
     closeModal();
     closeStagePopover();
+    closeLastAttemptPopover();
     closePresetsPopover();
     ensureButtonStyles();
 
@@ -3151,6 +3652,7 @@
     ensureButtonStyles();
     closeModal();
     closeStagePopover();
+    closeLastAttemptPopover();
     closePresetsPopover();
 
     const scope = getPresetsScope();
@@ -3166,7 +3668,10 @@
             : null,
           excludedStages: normalizeExcludedStages(
             editingPreset.excludedStages ?? editingPreset.stageExclusions
-          )
+          ),
+          lastAttemptFilter: isLeadsView
+            ? normalizeLastAttemptFilter(editingPreset.lastAttemptFilter)
+            : null
         }
       : null;
 
@@ -3211,42 +3716,18 @@
     nameInput.required = true;
     if (isEditing) nameInput.value = editingPreset.name || '';
 
-    const rollingLabel = document.createElement('label');
-    rollingLabel.setAttribute('for', 'dc-preset-rolling-select');
-    rollingLabel.textContent = 'Date Range Behavior';
-
-    const rollingSelect = document.createElement('select');
-    rollingSelect.id = 'dc-preset-rolling-select';
-
-    const customDaysWrap = document.createElement('div');
-    customDaysWrap.className = 'dc-preset-custom-days';
-    customDaysWrap.hidden = true;
-    const customDaysPrefix = document.createElement('span');
-    customDaysPrefix.textContent = 'Rolling last';
-    const customDaysInput = document.createElement('input');
-    customDaysInput.type = 'number';
-    customDaysInput.min = '1';
-    customDaysInput.max = '730';
-    customDaysInput.value = '15';
-    customDaysInput.setAttribute('aria-label', 'Rolling days count');
-    const customDaysSuffix = document.createElement('span');
-    customDaysSuffix.textContent = 'days';
-    customDaysWrap.append(customDaysPrefix, customDaysInput, customDaysSuffix);
-
-    const getEffectiveRollingValue = () => {
-      if (rollingSelect.value === 'rolling-custom') {
-        const parsed = Number(customDaysInput.value);
-        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 730) return null;
-        return `rolling-days:${parsed}`;
-      }
-      return rollingSelect.value || 'keep';
-    };
+    let currentRollingValue = isEditing && editingPreset.rollingDate ? editingPreset.rollingDate : 'keep';
+    let availableLeadsFilters = {};
+    let availableApptItems = [];
+    let activeEditorKey = null;
+    let activeEditorAnchor = null;
+    let activeFieldPopCleanup = null;
 
     const BUILTIN_DAY_VALUES = new Set([7, 14, 15, 30, 60, 90]);
 
-    const populateRollingOptions = (preferredVal) => {
-      const prevVal = preferredVal !== undefined ? preferredVal : rollingSelect.value || 'keep';
-      rollingSelect.replaceChildren();
+    const getEffectiveRollingValue = () => currentRollingValue || 'keep';
+
+    const getDateMenuOptions = () => {
       const baseOptions = isLeadsView ? ROLLING_DATE_OPTIONS : APPT_ROLLING_DATE_OPTIONS;
       const spanDays = computeCustomDateSpanDays(snapshot, isLeadsView);
       const compactRange = isLeadsView
@@ -3258,48 +3739,118 @@
               identifier: 'custom'
             })
           : snapshot?.filters?.appointmentDate?.type || '';
-
-      const optionsToRender = [];
+      const out = [];
       for (const opt of baseOptions) {
+        if (opt.value === 'rolling-custom') continue;
         if (opt.value === 'keep') {
-          optionsToRender.push({
+          out.push({
             value: 'keep',
             label: compactRange ? `Keep specific dates (${compactRange})` : opt.label
           });
           if (spanDays && !BUILTIN_DAY_VALUES.has(spanDays)) {
-            optionsToRender.push({
+            out.push({
               value: `rolling-days:${spanDays}`,
               label: `Rolling: Last ${spanDays} ${spanDays === 1 ? 'day' : 'days'} (from selection)`
             });
           }
         } else {
-          optionsToRender.push(opt);
+          out.push(opt);
         }
       }
-
-      for (const opt of optionsToRender) {
-        const optionEl = document.createElement('option');
-        optionEl.value = opt.value;
-        optionEl.textContent = opt.label;
-        rollingSelect.appendChild(optionEl);
-      }
-
-      const customDaysMatch = typeof prevVal === 'string' && prevVal.match(/^rolling-days:(\d+)$/);
-      if (optionsToRender.some((o) => o.value === prevVal)) {
-        rollingSelect.value = prevVal;
-        customDaysWrap.hidden = prevVal !== 'rolling-custom';
-      } else if (customDaysMatch) {
-        rollingSelect.value = 'rolling-custom';
-        customDaysInput.value = customDaysMatch[1];
-        customDaysWrap.hidden = false;
-      } else {
-        rollingSelect.value = 'keep';
-        customDaysWrap.hidden = true;
-      }
-      customDaysInput.disabled = customDaysWrap.hidden;
+      return out;
     };
 
-    populateRollingOptions(isEditing && editingPreset.rollingDate ? editingPreset.rollingDate : 'keep');
+    const LEADS_CATEGORY_META = [
+      ['date', 'Date'],
+      ['stages', 'Stages'],
+      ['lastAttempt', 'Last Attempt'],
+      ['users', 'Users'],
+      ['sources', 'Source'],
+      ['stores', 'Store'],
+      ['teams', 'Team'],
+      ['tags', 'Tags'],
+      ['customerTags', 'Customer Tags'],
+      ['vehicleStatuses', 'New/Used'],
+      ['years', 'Year'],
+      ['makes', 'Make'],
+      ['models', 'Model'],
+      ['mileages', 'Mileage']
+    ];
+
+    const CATEGORY_ID_FIELD = {
+      users: 'userId',
+      stores: 'storeId',
+      teams: 'teamId',
+      sources: 'sourceType',
+      makes: 'make',
+      models: 'model',
+      years: 'year',
+      vehicleStatuses: 'status',
+      tags: 'tagType',
+      customerTags: 'customerTagId'
+    };
+
+    const getOptionIdentity = (item, catKey = '') => {
+      if (item === null || item === undefined) return '';
+      if (typeof item !== 'object') return String(item).toLowerCase();
+      const preferredField = catKey && catKey.startsWith('appt:') ? 'value' : CATEGORY_ID_FIELD[catKey];
+      const preferredVal = preferredField ? item[preferredField] : undefined;
+      const id =
+        preferredVal ??
+        item.userId ??
+        item.storeId ??
+        item.teamId ??
+        item.sourceType ??
+        item.tagType ??
+        item.customerTagId ??
+        item.make ??
+        item.model ??
+        item.year ??
+        item.status ??
+        item.value ??
+        item.id ??
+        item.displayName ??
+        item.name;
+      return id !== undefined && id !== null ? String(id).toLowerCase() : JSON.stringify(item);
+    };
+
+    const getOptionFullLabel = (opt, catKey = '') => {
+      if (opt === null || opt === undefined) return '';
+      if (typeof opt !== 'object') return String(opt);
+      const raw =
+        opt.displayName ??
+        opt.fullName ??
+        opt.name ??
+        opt.label ??
+        opt.title ??
+        opt.make ??
+        opt.model ??
+        opt.year ??
+        opt.status ??
+        opt.value ??
+        getOptionIdentity(opt, catKey);
+      return String(raw ?? '').trim();
+    };
+
+    const ensureActiveKey = (key) => {
+      if (!snapshot) return;
+      if (!Array.isArray(snapshot.activeFilters)) snapshot.activeFilters = [];
+      if (!snapshot.activeFilters.some((k) => String(k || '').toLowerCase() === key.toLowerCase())) {
+        snapshot.activeFilters.push(key);
+      }
+    };
+
+    const closeFieldDropdown = () => {
+      if (activeFieldPopCleanup) {
+        const fn = activeFieldPopCleanup;
+        activeFieldPopCleanup = null;
+        fn();
+      }
+      const existingPop = document.getElementById('dc-preset-field-dropdown');
+      if (existingPop) existingPop.remove();
+      activeEditorKey = null;
+      activeEditorAnchor = null;
+    };
 
     const summaryHead = document.createElement('div');
     summaryHead.className = 'dc-preset-summary-head';
@@ -3308,14 +3859,41 @@
     summaryLabel.textContent = 'Active Filters';
     summaryHead.appendChild(summaryLabel);
 
-    let captureBtn = null;
+    const summaryActions = document.createElement('div');
+    summaryActions.className = 'dc-preset-summary-actions';
+
+    let useCurrentBtn = null;
     if (isEditing) {
-      captureBtn = document.createElement('button');
-      captureBtn.type = 'button';
-      captureBtn.className = 'dc-preset-link-btn';
-      captureBtn.textContent = 'Use current page filters';
-      summaryHead.appendChild(captureBtn);
+      useCurrentBtn = document.createElement('button');
+      useCurrentBtn.type = 'button';
+      useCurrentBtn.className = 'dc-preset-link-btn';
+      useCurrentBtn.textContent = 'Use current';
+      useCurrentBtn.title = 'Replace preset filters with current page filters';
+      useCurrentBtn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        closeFieldDropdown();
+        loadCurrentPageFilters(false);
+      });
+      summaryActions.appendChild(useCurrentBtn);
     }
+
+    const addFilterBtn = document.createElement('button');
+    addFilterBtn.type = 'button';
+    addFilterBtn.className = 'dc-preset-add-btn';
+    addFilterBtn.textContent = '+';
+    addFilterBtn.title = 'Add filter';
+    addFilterBtn.setAttribute('aria-label', 'Add filter');
+    addFilterBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted || !snapshot) return;
+      if (activeEditorKey === 'add-menu') {
+        closeFieldDropdown();
+        renderSummary();
+      } else {
+        openFieldDropdown('add-menu', addFilterBtn);
+      }
+    });
+    summaryActions.appendChild(addFilterBtn);
+    summaryHead.appendChild(summaryActions);
 
     const summaryList = document.createElement('dl');
     summaryList.className = 'dc-preset-summary';
@@ -3323,6 +3901,458 @@
     const errorEl = document.createElement('p');
     errorEl.className = 'dc-preset-error';
     errorEl.setAttribute('role', 'alert');
+
+    const findLiveAnchor = (key, fallback) => {
+      if (key === 'add-menu') return addFilterBtn;
+      if (key) {
+        for (const btn of summaryList.querySelectorAll('button.dc-preset-summary-edit')) {
+          if (btn.dataset.filterKey === key) return btn;
+        }
+      }
+      if (fallback?.isConnected) return fallback;
+      return addFilterBtn;
+    };
+
+    const openFieldDropdown = (key, anchorBtn) => {
+      closeFieldDropdown();
+      if (!key || !snapshot) return;
+      activeEditorKey = key;
+      renderSummary();
+      const liveAnchor = findLiveAnchor(key, anchorBtn);
+      if (!liveAnchor) return;
+      activeEditorAnchor = liveAnchor;
+
+      const pop = document.createElement('div');
+      pop.id = 'dc-preset-field-dropdown';
+      pop.className = 'dc-preset-field-dropdown';
+      pop.setAttribute('role', 'dialog');
+
+      const positionDropdown = () => {
+        const anchor = findLiveAnchor(key, liveAnchor);
+        if (!anchor || !anchor.isConnected) return;
+        activeEditorAnchor = anchor;
+        const rect = anchor.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return;
+        const popWidth = key === 'add-menu' ? 220 : Math.max(290, Math.min(360, Math.round(rect.width)));
+        pop.style.width = `${popWidth}px`;
+        const leftPx = Math.max(12, Math.min(Math.round(rect.left), window.innerWidth - popWidth - 12));
+        const spaceBelow = window.innerHeight - rect.bottom - 12;
+        pop.style.top = '';
+        pop.style.bottom = '';
+        if (spaceBelow < 220 && rect.top > 240) {
+          pop.style.bottom = `${Math.round(window.innerHeight - rect.top + 6)}px`;
+        } else {
+          pop.style.top = `${Math.round(rect.bottom + 6)}px`;
+        }
+        pop.style.left = `${leftPx}px`;
+      };
+      positionDropdown();
+
+      if (key === 'add-menu') {
+        const listEl = document.createElement('div');
+        listEl.className = 'dc-pfd-menu';
+        const entries = [];
+        if (isLeadsView) {
+          for (const [k, label] of LEADS_CATEGORY_META) {
+            if ((k === 'stages' || k === 'lastAttempt') && !featureFlags.enableStageFilter) continue;
+            entries.push([k, label]);
+          }
+        } else {
+          entries.push(['appointmentDate', 'Date']);
+          const seenAppt = new Set();
+          for (const cat of availableApptItems) {
+            if (cat?.keyValue && !seenAppt.has(cat.keyValue)) {
+              seenAppt.add(cat.keyValue);
+              entries.push([`appt:${cat.keyValue}`, cat.keyValue]);
+            }
+          }
+          if (Array.isArray(snapshot.filters?.appointmentItems)) {
+            for (const cat of snapshot.filters.appointmentItems) {
+              if (cat?.keyValue && !seenAppt.has(cat.keyValue)) {
+                seenAppt.add(cat.keyValue);
+                entries.push([`appt:${cat.keyValue}`, cat.keyValue]);
+              }
+            }
+          }
+        }
+        for (const [k, label] of entries) {
+          const itemBtn = document.createElement('button');
+          itemBtn.type = 'button';
+          itemBtn.className = 'dc-pfd-item';
+          itemBtn.textContent = label;
+          itemBtn.addEventListener('click', (e) => {
+            if (!e.isTrusted) return;
+            if (k === 'date' || k === 'appointmentDate') {
+              if (currentRollingValue === 'keep' && !snapshot.filters?.date && !snapshot.filters?.appointmentDate) {
+                currentRollingValue = isLeadsView ? 'this-month' : 'appt-this-week';
+                renderSummary();
+              }
+            }
+            openFieldDropdown(k, addFilterBtn);
+          });
+          listEl.appendChild(itemBtn);
+        }
+        pop.appendChild(listEl);
+      } else if (key === 'date' || key === 'appointmentDate') {
+        const listEl = document.createElement('div');
+        listEl.className = 'dc-pfd-menu';
+        for (const opt of getDateMenuOptions()) {
+          const itemBtn = document.createElement('button');
+          itemBtn.type = 'button';
+          itemBtn.className =
+            currentRollingValue === opt.value ? 'dc-pfd-item is-selected' : 'dc-pfd-item';
+          itemBtn.textContent = opt.label;
+          itemBtn.addEventListener('click', (e) => {
+            if (!e.isTrusted) return;
+            currentRollingValue = opt.value;
+            closeFieldDropdown();
+            renderSummary();
+          });
+          listEl.appendChild(itemBtn);
+        }
+        const customRow = document.createElement('div');
+        customRow.className = 'dc-pfd-custom-days';
+        const customMatch = String(currentRollingValue || '').match(/^rolling-days:(\d+)$/);
+        const prefix = document.createElement('span');
+        prefix.textContent = 'Last';
+        const numIn = document.createElement('input');
+        numIn.type = 'number';
+        numIn.min = '1';
+        numIn.max = '730';
+        numIn.value = customMatch ? customMatch[1] : '15';
+        numIn.setAttribute('aria-label', 'Rolling days count');
+        const suffix = document.createElement('span');
+        suffix.textContent = 'days';
+        const applyDaysBtn = document.createElement('button');
+        applyDaysBtn.type = 'button';
+        applyDaysBtn.className = 'dc-pfd-apply-sm';
+        applyDaysBtn.textContent = 'Set';
+        applyDaysBtn.addEventListener('click', (e) => {
+          if (!e.isTrusted) return;
+          const n = Number(numIn.value);
+          if (!Number.isInteger(n) || n < 1 || n > 730) {
+            numIn.focus();
+            return;
+          }
+          currentRollingValue = `rolling-days:${n}`;
+          closeFieldDropdown();
+          renderSummary();
+        });
+        customRow.append(prefix, numIn, suffix, applyDaysBtn);
+        pop.append(listEl, customRow);
+      } else if (key === 'stages') {
+        const topRow = document.createElement('div');
+        topRow.className = 'dc-pfd-top';
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.className = 'dc-preset-link-btn';
+        allBtn.textContent = 'All';
+        allBtn.addEventListener('click', (e) => {
+          if (!e.isTrusted) return;
+          snapshot.excludedStages = [];
+          renderSummary();
+          openFieldDropdown('stages', anchorBtn);
+        });
+        const activeBtn = document.createElement('button');
+        activeBtn.type = 'button';
+        activeBtn.className = 'dc-preset-link-btn';
+        activeBtn.textContent = 'Active only';
+        activeBtn.addEventListener('click', (e) => {
+          if (!e.isTrusted) return;
+          snapshot.excludedStages = ['sold', 'delivered', 'dead', 'snoozed'];
+          renderSummary();
+          openFieldDropdown('stages', anchorBtn);
+        });
+        topRow.append(allBtn, activeBtn);
+
+        const listEl = document.createElement('div');
+        listEl.className = 'dc-pfd-checks';
+        const exclSet = new Set(normalizeExcludedStages(snapshot.excludedStages));
+        for (const st of LEAD_STAGES) {
+          const lbl = document.createElement('label');
+          lbl.className = 'dc-pfd-check';
+          const sp = document.createElement('span');
+          sp.textContent = st.label;
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = !exclSet.has(st.key);
+          cb.addEventListener('change', () => {
+            if (cb.checked) exclSet.delete(st.key);
+            else exclSet.add(st.key);
+            snapshot.excludedStages = Array.from(exclSet);
+            renderSummary();
+          });
+          lbl.append(sp, cb);
+          listEl.appendChild(lbl);
+        }
+        pop.append(topRow, listEl);
+      } else if (key === 'lastAttempt') {
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'dc-pfd-attempt';
+        const cur = snapshot.lastAttemptFilter || { mode: 'older', amount: 3, unit: 'days', includeNever: true };
+        let dMode = cur.mode || 'older';
+        let dAmount = cur.amount || 3;
+        let dUnit = cur.unit || 'days';
+        let dIncludeNever = cur.includeNever !== false;
+
+        const commitAttempt = () => {
+          snapshot.lastAttemptFilter =
+            dMode === 'never'
+              ? { mode: 'never' }
+              : normalizeLastAttemptFilter({
+                  mode: dMode,
+                  amount: dAmount,
+                  unit: dUnit,
+                  includeNever: dIncludeNever
+                });
+          renderSummary();
+        };
+
+        const modeRow = document.createElement('div');
+        modeRow.className = 'dc-preset-ie-modes';
+        for (const [val, txt] of [
+          ['older', 'Older than'],
+          ['within', 'Within last'],
+          ['never', 'Never']
+        ]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = val === dMode ? 'dc-preset-ie-chip is-active' : 'dc-preset-ie-chip';
+          b.textContent = txt;
+          b.addEventListener('click', (e) => {
+            if (!e.isTrusted) return;
+            dMode = val;
+            commitAttempt();
+            openFieldDropdown('lastAttempt', anchorBtn);
+          });
+          modeRow.appendChild(b);
+        }
+        bodyEl.appendChild(modeRow);
+
+        if (dMode !== 'never') {
+          const chips = document.createElement('div');
+          chips.className = 'dc-preset-ie-chips';
+          for (const q of [
+            { amount: 24, unit: 'hours', label: '24h' },
+            { amount: 3, unit: 'days', label: '3d' },
+            { amount: 7, unit: 'days', label: '7d' },
+            { amount: 14, unit: 'days', label: '14d' },
+            { amount: 30, unit: 'days', label: '30d' }
+          ]) {
+            const c = document.createElement('button');
+            c.type = 'button';
+            c.className =
+              dAmount === q.amount && dUnit === q.unit ? 'dc-preset-ie-chip is-active' : 'dc-preset-ie-chip';
+            c.textContent = q.label;
+            c.addEventListener('click', (e) => {
+              if (!e.isTrusted) return;
+              dAmount = q.amount;
+              dUnit = q.unit;
+              commitAttempt();
+              openFieldDropdown('lastAttempt', anchorBtn);
+            });
+            chips.appendChild(c);
+          }
+          bodyEl.appendChild(chips);
+
+          const custom = document.createElement('div');
+          custom.className = 'dc-preset-custom-days';
+          const numIn = document.createElement('input');
+          numIn.type = 'number';
+          numIn.min = '1';
+          numIn.max = dUnit === 'hours' ? '8760' : '3650';
+          numIn.value = String(dAmount);
+          const attemptErrEl = document.createElement('div');
+          attemptErrEl.className = 'dc-preset-error';
+          attemptErrEl.setAttribute('role', 'alert');
+          const validateAndCommitNum = () => {
+            const maxVal = dUnit === 'hours' ? 8760 : 3650;
+            numIn.max = String(maxVal);
+            const rawStr = numIn.value.trim();
+            const n = Math.round(Number(rawStr));
+            if (!rawStr || !Number.isFinite(n) || n < 1 || n > maxVal) {
+              attemptErrEl.textContent = `Enter 1–${maxVal} ${dUnit}.`;
+              return;
+            }
+            attemptErrEl.textContent = '';
+            dAmount = n;
+            commitAttempt();
+          };
+          numIn.addEventListener('input', validateAndCommitNum);
+          const unitSel = document.createElement('select');
+          for (const u of ['days', 'hours']) {
+            const o = document.createElement('option');
+            o.value = u;
+            o.textContent = u;
+            unitSel.appendChild(o);
+          }
+          unitSel.value = dUnit;
+          unitSel.addEventListener('change', () => {
+            dUnit = unitSel.value === 'hours' ? 'hours' : 'days';
+            validateAndCommitNum();
+          });
+          custom.append(numIn, unitSel);
+          bodyEl.append(custom, attemptErrEl);
+
+          if (dMode === 'older') {
+            const chkLbl = document.createElement('label');
+            chkLbl.className = 'dc-pfd-check';
+            const sp = document.createElement('span');
+            sp.textContent = 'Include never attempted';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = dIncludeNever;
+            cb.addEventListener('change', () => {
+              dIncludeNever = cb.checked;
+              commitAttempt();
+            });
+            chkLbl.append(sp, cb);
+            bodyEl.appendChild(chkLbl);
+          }
+        }
+        commitAttempt();
+        pop.appendChild(bodyEl);
+      } else {
+        // Native Leads or Appointments multi-select dropdown
+        const isApptCat = key.startsWith('appt:');
+        const catKey = isApptCat ? key.slice(5) : key;
+        const catLabel = isApptCat
+          ? catKey
+          : LEADS_CATEGORY_META.find(([k]) => k === catKey)?.[1] || catKey;
+
+        const currentSelected = isApptCat
+          ? Array.isArray(snapshot.filters?.appointmentItems)
+            ? snapshot.filters.appointmentItems.find((c) => c?.keyValue === catKey)?.options || []
+            : []
+          : Array.isArray(snapshot.filters?.[catKey])
+            ? snapshot.filters[catKey]
+            : [];
+
+        const availableList = isApptCat
+          ? availableApptItems.find((c) => c?.keyValue === catKey)?.options || []
+          : Array.isArray(availableLeadsFilters?.[catKey])
+            ? availableLeadsFilters[catKey]
+            : [];
+
+        const mergedMap = new Map();
+        for (const item of [...currentSelected, ...availableList]) {
+          const id = getOptionIdentity(item, key);
+          if (id && !mergedMap.has(id)) mergedMap.set(id, item);
+        }
+        const allOptions = Array.from(mergedMap.values());
+        const selectedIds = new Set(currentSelected.map((o) => getOptionIdentity(o, key)));
+
+        if (allOptions.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'dc-pfd-empty';
+          empty.textContent = 'No options loaded for this filter.';
+          pop.appendChild(empty);
+        } else {
+          let searchIn = null;
+          if (allOptions.length > 5) {
+            const sWrap = document.createElement('div');
+            sWrap.className = 'dc-pfd-search-wrap';
+            searchIn = document.createElement('input');
+            searchIn.type = 'search';
+            searchIn.className = 'dc-pfd-search';
+            searchIn.placeholder = `Search ${catLabel.toLowerCase()}...`;
+            sWrap.appendChild(searchIn);
+            pop.appendChild(sWrap);
+          }
+
+          const listEl = document.createElement('div');
+          listEl.className = 'dc-pfd-checks';
+          pop.appendChild(listEl);
+
+          const renderOptions = () => {
+            listEl.replaceChildren();
+            const q = (searchIn?.value || '').trim().toLowerCase();
+            for (const opt of allOptions) {
+              const labelText = getOptionFullLabel(opt, key) || String(getOptionIdentity(opt, key));
+              if (q && !labelText.toLowerCase().includes(q)) continue;
+              const id = getOptionIdentity(opt, key);
+              const lbl = document.createElement('label');
+              lbl.className = 'dc-pfd-check';
+              const sp = document.createElement('span');
+              sp.textContent = labelText;
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.checked = selectedIds.has(id);
+              cb.addEventListener('change', () => {
+                if (cb.checked) selectedIds.add(id);
+                else selectedIds.delete(id);
+                const nextSelected = allOptions.filter((o) => selectedIds.has(getOptionIdentity(o, key)));
+                if (!snapshot.filters) snapshot.filters = {};
+                if (isApptCat) {
+                  const others = (
+                    Array.isArray(snapshot.filters.appointmentItems) ? snapshot.filters.appointmentItems : []
+                  ).filter((c) => c?.keyValue !== catKey);
+                  if (nextSelected.length > 0) {
+                    others.push({
+                      keyValue: catKey,
+                      options: nextSelected.map((o) => ({
+                        displayName: typeof o.displayName === 'string' ? o.displayName : getOptionFullLabel(o, key),
+                        value: o.value,
+                        isSelected: true
+                      }))
+                    });
+                    ensureActiveKey(key);
+                  }
+                  snapshot.filters.appointmentItems = others;
+                } else {
+                  if (nextSelected.length > 0) {
+                    snapshot.filters[catKey] = nextSelected;
+                    ensureActiveKey(catKey);
+                  } else {
+                    delete snapshot.filters[catKey];
+                    if (Array.isArray(snapshot.activeFilters)) {
+                      snapshot.activeFilters = snapshot.activeFilters.filter(
+                        (k) => String(k || '').toLowerCase() !== catKey.toLowerCase()
+                      );
+                    }
+                  }
+                }
+                renderSummary();
+              });
+              lbl.append(sp, cb);
+              listEl.appendChild(lbl);
+            }
+          };
+
+          if (searchIn) searchIn.addEventListener('input', renderOptions);
+          renderOptions();
+        }
+      }
+
+      const onOutside = (e) => {
+        const curAnchor = findLiveAnchor(key, liveAnchor);
+        if (!pop.contains(e.target) && (!curAnchor || !curAnchor.contains(e.target))) {
+          closeFieldDropdown();
+          // Avoid rebuilding summaryList on mousedown if the click targets another row/remove button
+          // so that button's click event fires immediately on the first click.
+          if (summaryList.contains(e.target)) {
+            for (const b of summaryList.querySelectorAll('button.dc-preset-summary-edit.is-open')) {
+              b.classList.remove('is-open');
+            }
+          } else {
+            renderSummary();
+          }
+        }
+      };
+      const timer = window.setTimeout(() => {
+        document.addEventListener('mousedown', onOutside, true);
+      }, 0);
+      window.addEventListener('resize', positionDropdown);
+      summaryList.addEventListener('scroll', positionDropdown, { passive: true });
+      activeFieldPopCleanup = () => {
+        window.clearTimeout(timer);
+        document.removeEventListener('mousedown', onOutside, true);
+        window.removeEventListener('resize', positionDropdown);
+        summaryList.removeEventListener('scroll', positionDropdown);
+      };
+
+      document.body.appendChild(pop);
+    };
 
     const renderSummary = () => {
       summaryList.replaceChildren();
@@ -3338,7 +4368,8 @@
         filters: snapshot.filters,
         activeFilters: snapshot.activeFilters,
         rollingDate: getEffectiveRollingValue(),
-        excludedStages: snapshot.excludedStages
+        excludedStages: snapshot.excludedStages,
+        lastAttemptFilter: snapshot.lastAttemptFilter
       });
       if (rows.length === 0) {
         const dt = document.createElement('dt');
@@ -3355,18 +4386,40 @@
         dt.textContent = r.category;
         const dd = document.createElement('dd');
         dd.className = 'dc-preset-summary-val';
-        const txt = document.createElement('span');
-        txt.textContent = r.text;
+        const valBtn = document.createElement('button');
+        valBtn.type = 'button';
+        valBtn.dataset.filterKey = r.key || '';
+        valBtn.className =
+          activeEditorKey === r.key ? 'dc-preset-summary-edit is-open' : 'dc-preset-summary-edit';
+        const valText = document.createElement('span');
+        valText.className = 'dc-preset-summary-edit-text';
+        valText.textContent = r.text;
+        const valCaret = document.createElement('span');
+        valCaret.className = 'dc-preset-summary-edit-caret';
+        valCaret.textContent = '▾';
+        valBtn.append(valText, valCaret);
+        valBtn.addEventListener('click', (e) => {
+          if (!e.isTrusted || !snapshot) return;
+          if (activeEditorKey === r.key) {
+            closeFieldDropdown();
+            renderSummary();
+          } else {
+            openFieldDropdown(r.key, valBtn);
+          }
+        });
         const removeBtn = document.createElement('button');
         removeBtn.type = 'button';
         removeBtn.className = 'dc-preset-summary-rm';
-        removeBtn.textContent = '×';
+        removeBtn.textContent = '✕';
         removeBtn.title = `Remove ${r.category}`;
         removeBtn.setAttribute('aria-label', `Remove ${r.category}`);
         removeBtn.addEventListener('click', (e) => {
           if (!e.isTrusted || !snapshot) return;
+          if (activeEditorKey === r.key) closeFieldDropdown();
           if (r.key === 'stages') {
             snapshot.excludedStages = [];
+          } else if (r.key === 'lastAttempt') {
+            snapshot.lastAttemptFilter = null;
           } else if (r.key === 'date' || r.key === 'appointmentDate') {
             if (snapshot.filters) {
               delete snapshot.filters.date;
@@ -3377,7 +4430,7 @@
                 (k) => !['date', 'appointmentdate'].includes(String(k || '').toLowerCase())
               );
             }
-            populateRollingOptions('keep');
+            currentRollingValue = 'keep';
           } else if (r.key && r.key.startsWith('appt:')) {
             const catName = r.key.slice(5);
             if (Array.isArray(snapshot.filters?.appointmentItems)) {
@@ -3398,70 +4451,65 @@
           }
           renderSummary();
         });
-        dd.append(txt, removeBtn);
+        dd.append(valBtn, removeBtn);
         summaryList.append(dt, dd);
       }
     };
 
-    const loadCurrentPageFilters = () => {
+    const loadCurrentPageFilters = (availableOnly = false) => {
       if (!hasValidRuntime()) {
-        errorEl.textContent = 'Extension was updated — refresh this DriveCentric tab to reconnect.';
+        if (!availableOnly) {
+          errorEl.textContent = 'Extension was updated — refresh this DriveCentric tab to reconnect.';
+        }
         return;
       }
-      if (captureBtn) captureBtn.disabled = true;
+      if (!availableOnly && useCurrentBtn) useCurrentBtn.disabled = true;
       chrome.runtime
         .sendMessage({ type: 'DC_GET_PIPELINE_FILTERS', viewType: scope })
         .then((res) => {
           if (!modalAlive) return;
           if (!res?.ok) {
-            errorEl.textContent = res?.error || 'Could not read current Leads filters.';
+            if (!availableOnly) errorEl.textContent = res?.error || 'Could not read current filters.';
+            return;
+          }
+          if (res.result?.availableFilters && typeof res.result.availableFilters === 'object') {
+            availableLeadsFilters = res.result.availableFilters;
+          }
+          if (Array.isArray(res.result?.availableAppointmentItems)) {
+            availableApptItems = res.result.availableAppointmentItems;
+          }
+          if (availableOnly) {
+            if (activeEditorKey && activeEditorAnchor?.isConnected) {
+              openFieldDropdown(activeEditorKey, activeEditorAnchor);
+            }
             return;
           }
           errorEl.textContent = '';
           snapshot = {
             filters: res.result?.filters || {},
             activeFilters: Array.isArray(res.result?.activeFilters) ? res.result.activeFilters : [],
-            excludedStages: featureFlags.enableStageFilter ? [...getActiveExcludedStages(scope)] : []
+            excludedStages: featureFlags.enableStageFilter ? [...getActiveExcludedStages(scope)] : [],
+            lastAttemptFilter:
+              isLeadsView && featureFlags.enableStageFilter
+                ? normalizeLastAttemptFilter(activeLastAttemptFilter)
+                : null
           };
+          currentRollingValue = 'keep';
           saveBtn.disabled = false;
-          populateRollingOptions();
           renderSummary();
         })
         .catch(() => {
-          if (!modalAlive) return;
+          if (!modalAlive || availableOnly) return;
           errorEl.textContent = 'Could not read current filters — refresh this tab.';
         })
         .finally(() => {
-          if (modalAlive && captureBtn) captureBtn.disabled = false;
+          if (modalAlive && useCurrentBtn) useCurrentBtn.disabled = false;
         });
     };
 
-    if (captureBtn) {
-      captureBtn.addEventListener('click', (e) => {
-        if (!e.isTrusted) return;
-        loadCurrentPageFilters();
-      });
-    }
-
-    rollingSelect.addEventListener('change', () => {
-      customDaysWrap.hidden = rollingSelect.value !== 'rolling-custom';
-      customDaysInput.disabled = customDaysWrap.hidden;
-      if (!customDaysWrap.hidden) customDaysInput.focus();
-      renderSummary();
-    });
-    customDaysInput.addEventListener('input', renderSummary);
     renderSummary();
 
-    body.append(
-      nameLabel,
-      nameInput,
-      rollingLabel,
-      rollingSelect,
-      customDaysWrap,
-      summaryHead,
-      summaryList,
-      errorEl
-    );
+    body.append(nameLabel, nameInput, summaryHead, summaryList, errorEl);
 
     const footer = document.createElement('footer');
     footer.className = 'dc-preset-footer';
@@ -3492,10 +4540,16 @@
     const onEsc = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (activeEditorKey) {
+          closeFieldDropdown();
+          renderSummary();
+          return;
+        }
         cleanup();
       }
     };
     const cleanup = () => {
+      closeFieldDropdown();
       modalAlive = false;
       activeModalCleanup = null;
       document.removeEventListener('keydown', onEsc, true);
@@ -3525,11 +4579,6 @@
         return;
       }
       const effectiveRolling = getEffectiveRollingValue();
-      if (!effectiveRolling) {
-        errorEl.textContent = 'Enter a whole number of rolling days between 1 and 730.';
-        customDaysInput.focus();
-        return;
-      }
       saveBtn.disabled = true;
       try {
         const currentPresets = getActivePresets(scope);
@@ -3569,7 +4618,10 @@
                     filters: cleanedFilters,
                     activeFilters: cleanedActiveFilters,
                     rollingDate: getEffectiveRollingValue(),
-                    excludedStages: [...snapshot.excludedStages]
+                    excludedStages: [...snapshot.excludedStages],
+                    lastAttemptFilter: isLeadsView
+                      ? normalizeLastAttemptFilter(snapshot.lastAttemptFilter)
+                      : null
                   }
                 : p
             ),
@@ -3600,6 +4652,9 @@
             activeFilters: cleanedActiveFilters,
             rollingDate: getEffectiveRollingValue(),
             excludedStages: [...snapshot.excludedStages],
+            lastAttemptFilter: isLeadsView
+              ? normalizeLastAttemptFilter(snapshot.lastAttemptFilter)
+              : null,
             hiddenInMenu: false,
             createdAt: new Date().toISOString()
           };
@@ -3628,7 +4683,9 @@
     if (isEditing) nameInput.select();
 
     if (!isEditing) {
-      loadCurrentPageFilters();
+      loadCurrentPageFilters(false);
+    } else {
+      loadCurrentPageFilters(true);
     }
   }
 
@@ -3636,6 +4693,7 @@
     ensureButtonStyles();
     closeModal();
     closeStagePopover();
+    closeLastAttemptPopover();
     closePresetsPopover();
 
     const triggerEl = document.getElementById(PRESETS_BTN_ID);
@@ -4136,11 +5194,12 @@
       .dc-native-presets .dc-preset-summary {
         display: grid;
         grid-template-columns: 104px minmax(0, 1fr);
-        gap: 6px 12px;
-        max-height: 150px;
+        align-items: center;
+        gap: 8px 12px;
+        max-height: min(380px, 48vh);
         overflow-y: auto;
         margin: 0;
-        padding: 12px;
+        padding: 12px 14px;
         border: 1px solid var(--color-border, #36383F);
         border-radius: 6px;
         background: var(--color-background-subtle, #36383F);
@@ -4173,22 +5232,82 @@
         padding: 0 10px;
         text-align: center;
       }
+      .dc-native-presets .dc-preset-summary-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
       .dc-native-presets .dc-preset-summary-val {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
+        min-width: 0;
       }
-      .dc-native-presets .dc-preset-summary-rm {
-        width: 22px;
-        height: 22px;
-        min-width: 22px !important;
+      .dc-native-presets .dc-preset-add-btn {
+        width: 26px;
+        height: 26px;
+        min-width: 26px !important;
         padding: 0 !important;
         border: 0;
-        border-radius: 4px;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--color-primary-bright, #9E89DA) !important;
+        font-size: 20px !important;
+        font-weight: 600 !important;
+        line-height: 1 !important;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .dc-native-presets .dc-preset-add-btn:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      .dc-native-presets .dc-preset-summary-edit {
+        flex: 1;
+        min-width: 0 !important;
+        height: 30px;
+        padding: 0 8px !important;
+        margin-left: -8px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: inherit !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+        text-align: left;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        transition: background-color 120ms ease;
+      }
+      .dc-native-presets .dc-preset-summary-edit-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .dc-native-presets .dc-preset-summary-edit-caret {
+        color: var(--color-text-lighter, #9B9B9B);
+        flex-shrink: 0;
+      }
+      .dc-native-presets .dc-preset-summary-edit:hover,
+      .dc-native-presets .dc-preset-summary-edit.is-open {
+        background: var(--color-list-item-dark-hover, #474A52);
+      }
+      .dc-native-presets .dc-preset-summary-rm {
+        width: 28px;
+        height: 28px;
+        min-width: 28px !important;
+        padding: 0 6px !important;
+        border: 0;
+        border-radius: 5px;
         background: transparent;
         color: var(--color-text-lighter, #9B9B9B) !important;
-        font-size: 16px !important;
+        font-size: 13px !important;
         line-height: 1 !important;
         cursor: pointer;
         display: inline-flex;
@@ -4203,6 +5322,234 @@
       .dc-native-presets .dc-preset-summary-rm:focus-visible {
         outline: 2px solid var(--color-primary-bright, #7864AF);
         outline-offset: -1px;
+      }
+      .dc-preset-field-dropdown {
+        position: fixed;
+        z-index: 2147483647;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 8px;
+        background: var(--color-modal-background, #2A2C32);
+        box-shadow: 0 20px 36px rgba(0, 0, 0, 0.45);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif;
+        color: var(--color-text-dropdown, #FCFCFC);
+        overflow: hidden;
+        box-sizing: border-box;
+      }
+      .dc-preset-field-dropdown *,
+      .dc-preset-field-dropdown *::before,
+      .dc-preset-field-dropdown *::after {
+        box-sizing: border-box;
+      }
+      .dc-pfd-menu {
+        display: flex;
+        flex-direction: column;
+        max-height: 260px;
+        overflow-y: auto;
+        padding: 4px 0;
+      }
+      .dc-pfd-item {
+        width: 100%;
+        min-height: 36px;
+        padding: 7px 14px;
+        border: 0;
+        background: transparent;
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: inherit !important;
+        font-size: 13px !important;
+        font-weight: 500 !important;
+        text-align: left;
+        cursor: pointer;
+      }
+      .dc-pfd-item:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      .dc-pfd-item.is-selected {
+        background: var(--color-button-ui, #4E3C81);
+        font-weight: 600 !important;
+      }
+      .dc-pfd-custom-days {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        border-top: 1px solid var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+        font-size: 12px;
+      }
+      .dc-pfd-custom-days input {
+        width: 64px;
+        height: 30px;
+        padding: 0 8px;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 5px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-size: 13px;
+        text-align: center;
+      }
+      .dc-pfd-apply-sm {
+        margin-left: auto;
+        height: 30px;
+        padding: 0 12px !important;
+        border: 0;
+        border-radius: 5px;
+        background: var(--color-button-ui, #4E3C81);
+        color: #FCFCFC !important;
+        font-family: inherit !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        cursor: pointer;
+      }
+      .dc-pfd-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+      }
+      .dc-pfd-search-wrap {
+        display: flex;
+        width: 100%;
+        padding: 10px 10px 6px;
+        box-sizing: border-box !important;
+      }
+      .dc-pfd-search {
+        flex: 1 1 auto;
+        display: block !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
+        height: 34px !important;
+        margin: 0 !important;
+        padding: 0 10px !important;
+        box-sizing: border-box !important;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 6px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: inherit;
+        font-size: 13px;
+        outline: none;
+      }
+      .dc-pfd-search:focus {
+        border-color: var(--color-primary-bright, #7864AF);
+      }
+      .dc-pfd-checks {
+        display: flex;
+        flex-direction: column;
+        max-height: 240px;
+        overflow-y: auto;
+        padding: 4px 0;
+      }
+      .dc-pfd-check {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        min-height: 36px;
+        padding: 6px 14px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--color-text-dropdown, #FCFCFC);
+        cursor: pointer;
+        user-select: none;
+      }
+      .dc-pfd-check:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      .dc-pfd-check input {
+        width: 16px;
+        height: 16px;
+        accent-color: var(--color-button-ui-inverted, #624BA1);
+        flex-shrink: 0;
+      }
+      .dc-pfd-attempt {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 12px;
+      }
+      .dc-preset-field-dropdown .dc-preset-link-btn {
+        height: 28px;
+        min-height: 28px;
+        padding: 0 8px !important;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--color-primary-bright, #9E8CF2) !important;
+        font-family: inherit !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        line-height: 1 !important;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: background-color 120ms ease;
+      }
+      .dc-preset-field-dropdown .dc-preset-link-btn:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      .dc-preset-field-dropdown .dc-preset-ie-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .dc-preset-field-dropdown .dc-preset-ie-chip {
+        height: 28px;
+        padding: 0 10px !important;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 6px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: inherit !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+      .dc-preset-field-dropdown .dc-preset-ie-chip:hover {
+        background: var(--color-list-item-dark-hover, #474A52);
+      }
+      .dc-preset-field-dropdown .dc-preset-ie-chip.is-active {
+        background: var(--color-button-ui, #4E3C81);
+        border-color: var(--color-primary-bright, #7864AF);
+        color: #FCFCFC !important;
+      }
+      .dc-preset-field-dropdown .dc-preset-custom-days {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .dc-preset-field-dropdown .dc-preset-custom-days input[type="number"],
+      .dc-preset-field-dropdown .dc-preset-custom-days select {
+        height: 32px;
+        padding: 0 10px;
+        box-sizing: border-box;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 6px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: inherit;
+        font-size: 13px;
+        outline: none;
+      }
+      .dc-preset-field-dropdown .dc-preset-custom-days input[type="number"] {
+        width: 78px;
+        text-align: center;
+      }
+      .dc-preset-field-dropdown .dc-preset-error {
+        margin: 0;
+        color: var(--color-red, #FF4C5C);
+        font-size: 12px;
+        line-height: 16px;
+      }
+      .dc-preset-field-dropdown .dc-preset-error:empty {
+        display: none;
+      }
+      .dc-pfd-empty {
+        padding: 14px;
+        font-size: 13px;
+        color: var(--color-text-lighter, #9B9B9B);
       }
       .dc-native-presets .dc-preset-hint {
         margin: 0;
@@ -4425,7 +5772,8 @@
       .dc-native-presets .dc-pm-chip:hover {
         background: var(--color-list-item-dark-hover, #474A52);
       }
-      #${STAGE_PILL_ID} {
+      #${STAGE_PILL_ID},
+      #${LAST_ATTEMPT_PILL_ID} {
         display: inline-flex;
         align-items: center;
         gap: 8px;
@@ -4445,10 +5793,12 @@
         -moz-osx-font-smoothing: grayscale;
         transition: background-color 140ms ease;
       }
-      #${STAGE_PILL_ID}:hover {
+      #${STAGE_PILL_ID}:hover,
+      #${LAST_ATTEMPT_PILL_ID}:hover {
         background: var(--color-primary, #453888);
       }
-      #${STAGE_PILL_ID} > .dc-stage-pill-main {
+      #${STAGE_PILL_ID} > .dc-stage-pill-main,
+      #${LAST_ATTEMPT_PILL_ID} > .dc-stage-pill-main {
         height: 100%;
         min-width: 0;
         margin: 0;
@@ -4461,7 +5811,9 @@
         align-items: center;
       }
       #${STAGE_PILL_ID} .dc-stage-pill-main,
-      #${STAGE_PILL_ID} .dc-stage-pill-label {
+      #${STAGE_PILL_ID} .dc-stage-pill-label,
+      #${LAST_ATTEMPT_PILL_ID} .dc-stage-pill-main,
+      #${LAST_ATTEMPT_PILL_ID} .dc-stage-pill-label {
         font-family: var(--dc-chip-ff, Montserrat, Roboto, 'Helvetica Neue', sans-serif) !important;
         font-size: var(--dc-chip-fs, 14px) !important;
         font-weight: var(--dc-chip-fw, 600) !important;
@@ -4469,12 +5821,14 @@
         line-height: 1 !important;
         text-transform: none !important;
       }
-      #${STAGE_PILL_ID} > .dc-stage-pill-main:focus-visible {
+      #${STAGE_PILL_ID} > .dc-stage-pill-main:focus-visible,
+      #${LAST_ATTEMPT_PILL_ID} > .dc-stage-pill-main:focus-visible {
         outline: 2px solid #c4b5fd;
         outline-offset: 2px;
         border-radius: 2px;
       }
-      #${STAGE_PILL_ID} > .dc-stage-pill-clear {
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear,
+      #${LAST_ATTEMPT_PILL_ID} > .dc-stage-pill-clear {
         width: var(--dc-chip-ico, 16px);
         height: var(--dc-chip-ico, 16px);
         min-width: 0;
@@ -4490,15 +5844,18 @@
         flex: 0 0 var(--dc-chip-ico, 16px);
         transition: opacity 120ms ease;
       }
-      #${STAGE_PILL_ID} > .dc-stage-pill-clear svg {
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear svg,
+      #${LAST_ATTEMPT_PILL_ID} > .dc-stage-pill-clear svg {
         display: block;
         width: 100%;
         height: 100%;
       }
-      #${STAGE_PILL_ID} > .dc-stage-pill-clear:hover {
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear:hover,
+      #${LAST_ATTEMPT_PILL_ID} > .dc-stage-pill-clear:hover {
         opacity: 0.88;
       }
-      #${STAGE_PILL_ID} > .dc-stage-pill-clear:focus-visible {
+      #${STAGE_PILL_ID} > .dc-stage-pill-clear:focus-visible,
+      #${LAST_ATTEMPT_PILL_ID} > .dc-stage-pill-clear:focus-visible {
         outline: 2px solid #c4b5fd;
         outline-offset: 2px;
         border-radius: 999px;
@@ -4606,8 +5963,10 @@
         color: var(--dc-theme-primary-default, var(--color-button-ui-inverted, #624BA1));
       }
       #${STAGE_POPOVER_ID} .dc-sp-checkbox.checked svg {
-        background: var(--color-primary-button-text, #FCFCFC);
-        border-radius: 3px;
+        background: linear-gradient(
+          var(--color-primary-button-text, #FCFCFC),
+          var(--color-primary-button-text, #FCFCFC)
+        ) center / 13px 13px no-repeat;
       }
       #${STAGE_POPOVER_ID} .dc-sp-footer {
         position: relative;
@@ -4653,7 +6012,8 @@
         outline: 2px solid var(--color-primary-bright, #7864AF);
         outline-offset: 2px;
       }
-      #${ADD_FILTER_STAGE_ITEM_ID} {
+      #${ADD_FILTER_STAGE_ITEM_ID},
+      #${ADD_FILTER_ATTEMPT_ITEM_ID} {
         position: relative;
         width: 100%;
         height: 48px;
@@ -4676,7 +6036,8 @@
         box-sizing: border-box;
         transition: background-color 120ms ease;
       }
-      #${ADD_FILTER_STAGE_ITEM_ID}::before {
+      #${ADD_FILTER_STAGE_ITEM_ID}::before,
+      #${ADD_FILTER_ATTEMPT_ITEM_ID}::before {
         content: '';
         position: absolute;
         top: 0;
@@ -4686,12 +6047,162 @@
         background: var(--color-highlight-100, rgba(255, 255, 255, 0.1));
         pointer-events: none;
       }
-      #${ADD_FILTER_STAGE_ITEM_ID}:hover {
+      #${ADD_FILTER_STAGE_ITEM_ID}:hover,
+      #${ADD_FILTER_ATTEMPT_ITEM_ID}:hover {
         background: var(--color-list-item-hover, #36383F);
       }
-      #${ADD_FILTER_STAGE_ITEM_ID}:focus-visible {
+      #${ADD_FILTER_STAGE_ITEM_ID}:focus-visible,
+      #${ADD_FILTER_ATTEMPT_ITEM_ID}:focus-visible {
         outline: 2px solid var(--color-primary-bright, #7864AF);
         outline-offset: -2px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} {
+        position: fixed;
+        z-index: 2147483645;
+        width: 300px;
+        border: 0;
+        border-radius: 8px;
+        background-color: var(--color-modal-background, #2A2C32);
+        box-shadow: 0 24px 38px 3px rgba(0, 0, 0, 0.14);
+        font-family: Montserrat, Roboto, 'Helvetica Neue', sans-serif;
+        color: var(--color-text-dropdown, #FCFCFC);
+        box-sizing: border-box;
+        overflow: hidden;
+        -webkit-font-smoothing: antialiased;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 16px 10px;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-x {
+        width: 28px;
+        height: 28px;
+        min-width: 0 !important;
+        padding: 0 !important;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--color-text-lighter, #9B9B9B) !important;
+        cursor: pointer;
+        font-size: 14px !important;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-x:hover {
+        background: var(--color-list-item-hover, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-pop-body {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        padding: 6px 16px 14px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-modes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-mode-btn,
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-chip {
+        height: 32px;
+        min-width: 0 !important;
+        padding: 0 8px !important;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 6px;
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+        font-family: inherit !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-mode-btn.is-active,
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-chip.is-active {
+        background: var(--color-button-ui, #4E3C81);
+        border-color: var(--color-primary-bright, #7864AF);
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-chips[hidden],
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-custom[hidden],
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-check[hidden],
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-hint[hidden] {
+        display: none;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-custom {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-custom input,
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-custom select {
+        height: 36px;
+        padding: 0 10px;
+        border: 1px solid var(--color-border-dropdown, #474A52);
+        border-radius: 6px;
+        background: var(--color-background-input, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC);
+        font-family: inherit;
+        font-size: 14px;
+        box-sizing: border-box;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-custom input {
+        width: 90px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-custom select {
+        flex: 1;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-check {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        cursor: pointer;
+        user-select: none;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-check input {
+        accent-color: var(--color-button-ui-inverted, #624BA1);
+        width: 16px;
+        height: 16px;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-attempt-hint {
+        font-size: 12px;
+        color: var(--color-text-lighter, #9B9B9B);
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px 16px;
+        border-top: 1px solid var(--color-highlight-100, rgba(255, 255, 255, 0.1));
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-sec,
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-pri {
+        height: 36px;
+        min-width: 0 !important;
+        padding: 0 18px !important;
+        border: 0;
+        border-radius: 6px;
+        font-family: inherit !important;
+        font-size: 14px !important;
+        font-weight: 600 !important;
+        cursor: pointer;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-sec {
+        background: var(--color-background-subtle, #36383F);
+        color: var(--color-text-dropdown, #FCFCFC) !important;
+      }
+      #${LAST_ATTEMPT_POPOVER_ID} .dc-stage-pop-pri {
+        background: var(--color-button-ui, #4E3C81);
+        color: var(--color-primary-button-text, #FCFCFC) !important;
       }
       #${EXPORT_GROUP_ID} {
         display: inline-flex;
@@ -4792,11 +6303,18 @@
   function reconcileStageFilterOnLeads() {
     if (getCurrentViewType() !== 'leads') return;
     syncStageFilterPill();
+    syncLastAttemptFilterPill();
     if (!featureFlags.enableStageFilter) {
       if (!stageExclusionsClearedByView.leads && !stageExclusionsInFlightByView.leads) {
         stageExclusionsInFlightByView.leads = true;
         chrome.runtime
-          .sendMessage({ type: 'DC_SET_STAGE_EXCLUSIONS', viewType: 'leads', excludedStages: [], refresh: false })
+          .sendMessage({
+            type: 'DC_SET_STAGE_EXCLUSIONS',
+            viewType: 'leads',
+            excludedStages: [],
+            lastAttemptFilter: null,
+            refresh: false
+          })
           .then((res) => {
             if (res?.ok) stageExclusionsClearedByView.leads = true;
           })
@@ -4811,8 +6329,13 @@
     if (!stageExclusionsSyncedByView.leads && !stageExclusionsInFlightByView.leads) {
       stageExclusionsInFlightByView.leads = true;
       const currentExcluded = getActiveExcludedStages('leads');
-      const shouldRefresh = currentExcluded.length > 0;
-      applyStageExclusionsToPage(currentExcluded, { refresh: shouldRefresh, silent: true })
+      const currentAttempt = normalizeLastAttemptFilter(activeLastAttemptFilter);
+      const shouldRefresh = currentExcluded.length > 0 || Boolean(currentAttempt);
+      applyStageExclusionsToPage(currentExcluded, {
+        refresh: shouldRefresh,
+        silent: true,
+        lastAttemptFilter: currentAttempt
+      })
         .then((ok) => {
           if (ok) stageExclusionsSyncedByView.leads = true;
         })
@@ -4823,14 +6346,16 @@
   }
 
   function isStagePillReady() {
-    if (
-      !featureFlags.enableStageFilter ||
-      getCurrentViewType() !== 'leads' ||
-      countActiveStageExclusions(getActiveExcludedStages('leads')) === 0
-    ) {
+    if (!featureFlags.enableStageFilter || getCurrentViewType() !== 'leads') {
       return true;
     }
-    return Boolean(document.getElementById(STAGE_PILL_ID)?.isConnected);
+    const stageOk =
+      countActiveStageExclusions(getActiveExcludedStages('leads')) === 0 ||
+      Boolean(document.getElementById(STAGE_PILL_ID)?.isConnected);
+    const attemptOk =
+      !normalizeLastAttemptFilter(activeLastAttemptFilter) ||
+      Boolean(document.getElementById(LAST_ATTEMPT_PILL_ID)?.isConnected);
+    return stageOk && attemptOk;
   }
 
   function ensureExportButton() {
@@ -4981,6 +6506,7 @@
                   type: 'DC_SET_STAGE_EXCLUSIONS',
                   viewType: targetView,
                   excludedStages: [],
+                  lastAttemptFilter: null,
                   refresh: targetView === activeView
                 })
                 .then((res) => {
