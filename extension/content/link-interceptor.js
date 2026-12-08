@@ -123,6 +123,23 @@
   }
 
   function findDeeplinkFromEvent(event) {
+    if (event.target instanceof Element) {
+      const match = event.target.closest(
+        'a[href^="drivecentric:" i], a[href^="web+drivecentric:" i], [data-drivecentric-lead], [data-dc-lead]'
+      );
+      if (match) {
+        if (match.tagName === 'A') {
+          const href = match.getAttribute('href');
+          if (href) return href.trim();
+        }
+        const dataLink = match.getAttribute('data-drivecentric-lead') || match.getAttribute('data-dc-lead');
+        if (dataLink) return `drivecentric://lead/${encodeURIComponent(dataLink.trim())}`;
+      }
+      if (!event.target.shadowRoot && !(event.target.getRootNode?.() instanceof ShadowRoot)) {
+        return null;
+      }
+    }
+
     const path = event.composedPath ? event.composedPath() : [];
     for (const node of path) {
       if (!(node instanceof Element)) continue;

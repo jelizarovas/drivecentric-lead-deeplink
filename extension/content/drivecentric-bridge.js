@@ -5,8 +5,9 @@
   const EXPORT_GROUP_ID = 'dc-export-lead-ids-group';
   const EXPORT_BTN_ID = 'dc-export-lead-ids-btn';
   const EXPORT_MENU_ID = 'dc-export-fields-menu';
-  const STORAGE_KEY = 'dcExportFieldConfigV2';
-  const BRIDGE_VERSION = '0.1.7';
+  const STORAGE_KEY = 'dcExportFieldConfigV3';
+  const LEGACY_STORAGE_KEY = 'dcExportFieldConfigV2';
+  const BRIDGE_VERSION = '0.1.8';
   const BRIDGE_INSTANCE_ID = `${BRIDGE_VERSION}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   function formatLocalTimestamp(date = new Date()) {
@@ -142,19 +143,47 @@
 
   const FIELD_BY_KEY = new Map(FIELD_CATALOG.map((f) => [f.key, f]));
 
-  function getDefaultConfig() {
+  const APPT_DEFAULT_KEYS = new Set([
+    'customerId',
+    'storeId',
+    'storeName',
+    'deeplink',
+    'appointmentDate',
+    'appointmentTime',
+    'appointmentStatus',
+    'appointmentType',
+    'appointmentAssignedTo',
+    'confirmed',
+    'vehicleYearMakeModelTrim'
+  ]);
+
+  function getCurrentViewType() {
+    const headerTitle = (
+      document.querySelector(
+        'drc-smart-header .smart-list-header__title, drc-smart-header h1, drc-smart-header h2, drc-smart-header'
+      )?.textContent || ''
+    ).trim();
+    if (/appointment/i.test(headerTitle) || /appointment/i.test(`${location.pathname}${location.hash}`)) {
+      return 'appointments';
+    }
+    return 'leads';
+  }
+
+  function getDefaultConfig(viewType = 'leads') {
+    const isAppts = viewType === 'appointments';
     return {
       columns: FIELD_CATALOG.map((f) => ({
         key: f.key,
-        enabled: f.pii ? false : f.defaultEnabled
+        enabled: f.pii ? false : isAppts ? APPT_DEFAULT_KEYS.has(f.key) : f.defaultEnabled
       }))
     };
   }
 
-  function normalizeConfig(saved) {
-    if (!saved || typeof saved !== 'object') return getDefaultConfig();
+  function normalizeConfig(saved, viewType = 'leads') {
+    if (!saved || typeof saved !== 'object') return getDefaultConfig(viewType);
     const seen = new Set();
     const cols = [];
+    const isAppts = viewType === 'appointments';
 
     if (Array.isArray(saved.columns)) {
       for (const item of saved.columns) {
@@ -175,7 +204,7 @@
       if (!seen.has(f.key)) {
         cols.push({
           key: f.key,
-          enabled: f.pii ? false : f.defaultEnabled
+          enabled: f.pii ? false : isAppts ? APPT_DEFAULT_KEYS.has(f.key) : f.defaultEnabled
         });
       }
     }
@@ -183,7 +212,14 @@
     return { columns: cols };
   }
 
-  let exportConfig = getDefaultConfig();
+  let exportConfigs = {
+    leads: getDefaultConfig('leads'),
+    appointments: getDefaultConfig('appointments')
+  };
+
+  function getViewConfig(viewType = getCurrentViewType()) {
+    return viewType === 'appointments' ? exportConfigs.appointments : exportConfigs.leads;
+  }
 
   function hasValidRuntime() {
     try {
@@ -201,17 +237,25 @@
   async function loadConfig() {
     if (!hasValidRuntime() || !chrome.storage?.local) return;
     try {
-      const data = await chrome.storage.local.get(STORAGE_KEY);
-      exportConfig = normalizeConfig(data?.[STORAGE_KEY]);
+      const data = await chrome.storage.local.get([STORAGE_KEY, LEGACY_STORAGE_KEY]);
+      const v3 = data?.[STORAGE_KEY];
+      const legacy = data?.[LEGACY_STORAGE_KEY];
+      exportConfigs = {
+        leads: normalizeConfig(v3?.leads || legacy, 'leads'),
+        appointments: normalizeConfig(v3?.appointments, 'appointments')
+      };
     } catch {
-      exportConfig = getDefaultConfig();
+      exportConfigs = {
+        leads: getDefaultConfig('leads'),
+        appointments: getDefaultConfig('appointments')
+      };
     }
   }
 
   async function saveConfig() {
     if (!hasValidRuntime() || !chrome.storage?.local) return;
     try {
-      await chrome.storage.local.set({ [STORAGE_KEY]: exportConfig });
+      await chrome.storage.local.set({ [STORAGE_KEY]: exportConfigs });
     } catch {
       // ignore storage errors
     }
@@ -277,8 +321,8 @@
     return null;
   }
 
-  function getActiveColumns() {
-    return exportConfig.columns.filter((c) => {
+  function getActiveColumns(viewType = getCurrentViewType()) {
+    return getViewConfig(viewType).columns.filter((c) => {
       const meta = FIELD_BY_KEY.get(c.key);
       if (!meta || meta.pii) return false;
       return c.enabled;
@@ -291,11 +335,13 @@
       showBanner('Extension was updated — refresh this DriveCentric tab to reconnect.', 'warn');
       return;
     }
-    const activeColumns = getActiveColumns();
+    const viewType = getCurrentViewType();
+    const activeColumns = getActiveColumns(viewType);
     if (activeColumns.length === 0) {
       showBanner('Select at least one export field first.', 'warn');
       return;
     }
+    saveConfig();
 
     btn.disabled = true;
     const originalText = btn.textContent;
@@ -725,6 +771,9 @@
     ensureModalStyles();
     closeModal();
 
+    const viewType = getCurrentViewType();
+    let viewConfig = getViewConfig(viewType);
+
     const backdrop = document.createElement('div');
     backdrop.id = EXPORT_MENU_ID;
     backdrop.setAttribute('role', 'dialog');
@@ -750,7 +799,7 @@
     title.textContent = 'Export Columns';
     const sub = document.createElement('div');
     sub.className = 'dc-em-sub';
-    sub.textContent = 'Saved automatically';
+    sub.textContent = `${viewType === 'appointments' ? 'Appointments' : 'Leads'} · Saved automatically`;
     stack.append(title, sub);
     brand.append(mark, stack);
 
@@ -829,7 +878,7 @@
     selectAllBtn.textContent = 'Select all';
     selectAllBtn.addEventListener('click', async () => {
       const q = (searchInput.value || '').trim().toLowerCase();
-      for (const col of exportConfig.columns) {
+      for (const col of viewConfig.columns) {
         const meta = FIELD_BY_KEY.get(col.key);
         if (!meta || meta.pii) continue;
         if (!isFieldVisibleInCatalog(meta)) continue;
@@ -853,7 +902,7 @@
     deselectAllBtn.textContent = 'Deselect all';
     deselectAllBtn.addEventListener('click', async () => {
       const q = (searchInput.value || '').trim().toLowerCase();
-      for (const col of exportConfig.columns) {
+      for (const col of viewConfig.columns) {
         const meta = FIELD_BY_KEY.get(col.key);
         if (!meta || meta.pii) continue;
         if (!isFieldVisibleInCatalog(meta)) continue;
@@ -896,7 +945,7 @@
     clearSelectedBtn.className = 'dc-em-mini-btn';
     clearSelectedBtn.textContent = 'Clear';
     clearSelectedBtn.addEventListener('click', async () => {
-      for (const col of exportConfig.columns) col.enabled = false;
+      for (const col of viewConfig.columns) col.enabled = false;
       await saveConfig();
       renderAll();
     });
@@ -917,7 +966,7 @@
     function renderSelectedPane() {
       const prevScrollTop = selectedScroll.scrollTop;
       selectedScroll.textContent = '';
-      const activeCols = getActiveColumns();
+      const activeCols = getActiveColumns(viewType);
       rightLabel.textContent = `Selected order (${activeCols.length})`;
 
       if (activeCols.length === 0) {
@@ -966,15 +1015,15 @@
           const toKey = col.key;
           if (!fromKey || fromKey === toKey) return;
 
-          const fromIdx = exportConfig.columns.findIndex((c) => c.key === fromKey);
+          const fromIdx = viewConfig.columns.findIndex((c) => c.key === fromKey);
           if (fromIdx === -1) return;
 
-          const [moved] = exportConfig.columns.splice(fromIdx, 1);
-          const toIdx = exportConfig.columns.findIndex((c) => c.key === toKey);
+          const [moved] = viewConfig.columns.splice(fromIdx, 1);
+          const toIdx = viewConfig.columns.findIndex((c) => c.key === toKey);
           if (toIdx === -1) {
-            exportConfig.columns.push(moved);
+            viewConfig.columns.push(moved);
           } else {
-            exportConfig.columns.splice(toIdx, 0, moved);
+            viewConfig.columns.splice(toIdx, 0, moved);
           }
           await saveConfig();
           renderSelectedPane();
@@ -1013,7 +1062,7 @@
       const prevScrollTop = catalogScroll.scrollTop;
       catalogScroll.textContent = '';
       const q = (searchInput.value || '').trim().toLowerCase();
-      const colByKey = new Map(exportConfig.columns.map((c) => [c.key, c]));
+      const colByKey = new Map(viewConfig.columns.map((c) => [c.key, c]));
       let totalMatches = 0;
       let hiddenEmptyMatches = 0;
 
@@ -1196,7 +1245,8 @@
     resetBtn.className = 'dc-em-ghost-btn';
     resetBtn.textContent = 'Reset defaults';
     resetBtn.addEventListener('click', async () => {
-      exportConfig = getDefaultConfig();
+      exportConfigs[viewType] = getDefaultConfig(viewType);
+      viewConfig = exportConfigs[viewType];
       await saveConfig();
       renderAll();
     });
@@ -1261,137 +1311,103 @@
       });
   }
 
-  function findClearAllReference() {
-    const candidates = document.querySelectorAll('button, a, [role="button"]');
-    for (const el of candidates) {
-      if ((el.textContent || '').trim() === 'Clear All') {
-        return el.querySelector('.drc-chip__content') || el;
-      }
+  const BTN_STYLE_ID = 'dc-export-btn-styles';
+
+  function ensureButtonStyles() {
+    const existing = document.getElementById(BTN_STYLE_ID);
+    if (existing) {
+      if (existing.dataset.dcBridgeVersion === BRIDGE_VERSION) return;
+      existing.remove();
     }
-    return document.querySelector('button.drc-chip--basic .drc-chip__content, button.drc-chip--basic');
-  }
-
-  function applyClearAllTypography(btn, dropBtn) {
-    const refEl = findClearAllReference();
-    const refStyle = refEl ? window.getComputedStyle(refEl) : null;
-    const bodyFont = window.getComputedStyle(document.body).fontFamily;
-    const fontFamily = refStyle?.fontFamily || bodyFont || "Roboto, 'Helvetica Neue', sans-serif";
-    const parsedPx = Number.parseFloat(refStyle?.fontSize || '0');
-    const fontSize = Number.isFinite(parsedPx) && parsedPx >= 13 ? refStyle.fontSize : '14px';
-    const fontWeight = refStyle?.fontWeight || '500';
-    const letterSpacing = refStyle?.letterSpacing || 'normal';
-    const color = refStyle?.color || 'var(--color-primary-text, #FCFCFC)';
-
-    btn.style.setProperty('font-family', fontFamily, 'important');
-    btn.style.setProperty('font-size', fontSize, 'important');
-    btn.style.setProperty('font-weight', fontWeight, 'important');
-    btn.style.setProperty('letter-spacing', letterSpacing, 'important');
-    btn.style.setProperty('color', color, 'important');
-    btn.style.setProperty('border-radius', '0', 'important');
-
-    dropBtn.style.setProperty('font-family', fontFamily, 'important');
-    dropBtn.style.setProperty('font-size', fontSize, 'important');
-    dropBtn.style.setProperty('font-weight', fontWeight, 'important');
-    dropBtn.style.setProperty('color', color, 'important');
-    dropBtn.style.setProperty('border-radius', '0', 'important');
-    return Boolean(refEl);
+    const style = document.createElement('style');
+    style.id = BTN_STYLE_ID;
+    style.dataset.dcBridgeVersion = BRIDGE_VERSION;
+    style.textContent = `
+      #${EXPORT_GROUP_ID} {
+        display: inline-flex;
+        align-items: center;
+        height: 36px;
+        margin-right: 8px;
+        border-radius: 4px;
+        border: 1px solid transparent;
+        background: transparent;
+        overflow: hidden;
+        transition: background-color 140ms ease;
+      }
+      #${EXPORT_GROUP_ID}:hover {
+        background: var(--color-background-surface, #2A2C32);
+      }
+      #${EXPORT_GROUP_ID} > button {
+        height: 36px;
+        border: none;
+        border-radius: 0 !important;
+        background: transparent;
+        color: var(--color-primary-text, #FCFCFC) !important;
+        font-family: inherit !important;
+        font-size: 14px !important;
+        font-weight: 500 !important;
+        letter-spacing: normal !important;
+        line-height: 1 !important;
+        cursor: pointer;
+        white-space: nowrap;
+        display: inline-flex;
+        align-items: center;
+        -webkit-font-smoothing: antialiased;
+        transition: background-color 140ms ease, border-color 140ms ease;
+      }
+      #${EXPORT_GROUP_ID} > button:hover {
+        background: var(--color-list-item-hover, #36383F);
+      }
+      #${EXPORT_GROUP_ID} > button:focus-visible {
+        outline: 2px solid #93c5fd;
+        outline-offset: -2px;
+      }
+      #${EXPORT_BTN_ID} {
+        padding: 8px 12px;
+      }
+      #${EXPORT_GROUP_ID} > .dc-export-drop-btn {
+        padding: 8px 8px;
+        border-left: 1px solid transparent;
+      }
+      #${EXPORT_GROUP_ID}:hover > .dc-export-drop-btn {
+        border-left-color: var(--color-surface-border, #36383F);
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
   }
 
   function ensureExportButton() {
-    if (!hasValidRuntime()) return;
-    const currentRoute = `${location.pathname}${location.hash}`;
+    if (!hasValidRuntime()) return false;
     const existingGroup = document.getElementById(EXPORT_GROUP_ID);
     if (existingGroup) {
       if (existingGroup.dataset.dcBridgeInstance !== BRIDGE_INSTANCE_ID) {
         existingGroup.remove();
       } else {
-        if (existingGroup.dataset.dcSyncedPath !== currentRoute) {
-          const existingBtn = document.getElementById(EXPORT_BTN_ID);
-          const existingDrop = existingGroup.querySelector('button[aria-label="Configure export fields"]');
-          if (existingBtn && existingDrop && applyClearAllTypography(existingBtn, existingDrop)) {
-            existingGroup.dataset.dcSyncedPath = currentRoute;
-          }
-        }
-        return;
+        return true;
       }
     }
     const anchor = findLeadsHeaderAnchor();
-    if (!anchor || !anchor.parentElement) return;
+    if (!anchor || !anchor.parentElement) return false;
+
+    ensureButtonStyles();
 
     const group = document.createElement('div');
     group.id = EXPORT_GROUP_ID;
     group.dataset.dcBridgeVersion = BRIDGE_VERSION;
     group.dataset.dcBridgeInstance = BRIDGE_INSTANCE_ID;
-    Object.assign(group.style, {
-      display: 'inline-flex',
-      alignItems: 'center',
-      height: '36px',
-      marginRight: '8px',
-      borderRadius: '4px',
-      border: '1px solid transparent',
-      background: 'transparent',
-      overflow: 'hidden',
-      transition: 'background-color 140ms ease'
-    });
 
     const btn = document.createElement('button');
     btn.id = EXPORT_BTN_ID;
     btn.type = 'button';
     btn.textContent = 'Export';
     btn.title = 'Export all filtered records using your selected columns';
-    Object.assign(btn.style, {
-      height: '36px',
-      padding: '8px 12px',
-      border: 'none',
-      background: 'transparent',
-      cursor: 'pointer',
-      lineHeight: '1',
-      whiteSpace: 'nowrap',
-      display: 'inline-flex',
-      alignItems: 'center',
-      WebkitFontSmoothing: 'antialiased',
-      transition: 'background-color 140ms ease'
-    });
 
     const dropBtn = document.createElement('button');
     dropBtn.type = 'button';
+    dropBtn.className = 'dc-export-drop-btn';
     dropBtn.textContent = '▾';
     dropBtn.setAttribute('aria-label', 'Configure export fields');
     dropBtn.title = 'Choose & reorder export fields';
-    Object.assign(dropBtn.style, {
-      height: '36px',
-      padding: '8px 8px',
-      border: 'none',
-      borderLeft: '1px solid transparent',
-      background: 'transparent',
-      cursor: 'pointer',
-      lineHeight: '1',
-      display: 'inline-flex',
-      alignItems: 'center',
-      transition: 'background-color 140ms ease, border-color 140ms ease'
-    });
-
-    if (applyClearAllTypography(btn, dropBtn)) {
-      group.dataset.dcSyncedPath = currentRoute;
-    }
-
-    group.addEventListener('mouseenter', () => {
-      group.style.background = 'var(--color-background-surface, #2A2C32)';
-      dropBtn.style.borderLeftColor = 'var(--color-surface-border, #36383F)';
-    });
-    group.addEventListener('mouseleave', () => {
-      group.style.background = 'transparent';
-      dropBtn.style.borderLeftColor = 'transparent';
-    });
-
-    for (const b of [btn, dropBtn]) {
-      b.addEventListener('mouseenter', () => {
-        b.style.background = 'var(--color-list-item-hover, #36383F)';
-      });
-      b.addEventListener('mouseleave', () => {
-        b.style.background = 'transparent';
-      });
-    }
 
     btn.addEventListener('click', (e) => {
       if (!e.isTrusted) return;
@@ -1410,37 +1426,59 @@
 
     group.append(btn, dropBtn);
     anchor.parentElement.insertBefore(group, anchor);
+    return true;
   }
 
   let scanTimer = null;
+  let stopWatchTimer = null;
   let observer = null;
-  const scheduleEnsure = () => {
-    if (!hasValidRuntime()) {
-      if (observer) {
-        observer.disconnect();
-        observer = null;
-      }
-      return;
-    }
-    if (scanTimer) return;
-    scanTimer = setTimeout(() => {
+
+  function stopMountWatch() {
+    if (scanTimer) {
+      clearTimeout(scanTimer);
       scanTimer = null;
+    }
+    if (stopWatchTimer) {
+      clearTimeout(stopWatchTimer);
+      stopWatchTimer = null;
+    }
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  }
+
+  function startBoundedMountWatch() {
+    stopMountWatch();
+    if (!document.body || !hasValidRuntime()) return;
+    if (ensureExportButton()) return;
+
+    observer = new MutationObserver(() => {
       if (!hasValidRuntime()) {
-        if (observer) {
-          observer.disconnect();
-          observer = null;
-        }
+        stopMountWatch();
         return;
       }
-      ensureExportButton();
-    }, 300);
-  };
+      if (scanTimer) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        if (ensureExportButton()) {
+          stopMountWatch();
+        }
+      }, 250);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    // Never keep a permanent document.body observer running during scrolling/typing.
+    stopWatchTimer = setTimeout(() => {
+      stopMountWatch();
+    }, 5000);
+  }
 
   loadConfig().then(() => {
     if (document.body && hasValidRuntime()) {
-      ensureExportButton();
-      observer = new MutationObserver(scheduleEnsure);
-      observer.observe(document.body, { childList: true, subtree: true });
+      startBoundedMountWatch();
+      window.addEventListener('hashchange', startBoundedMountWatch);
+      window.addEventListener('popstate', startBoundedMountWatch);
     }
   });
 

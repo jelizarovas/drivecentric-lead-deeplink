@@ -408,7 +408,9 @@ export async function executeDriveCentricRequest(request) {
       };
 
       const detectTargetTotal = () => {
-        const candidates = document.querySelectorAll('h1, h2, h3, h4, span, div');
+        const candidates = document.querySelectorAll(
+          'drc-smart-header h1, drc-smart-header h2, drc-smart-header h3, drc-smart-header h4, drc-smart-header span'
+        );
         for (const el of candidates) {
           if (el.children.length > 0) continue;
           const text = (el.textContent || '').trim();

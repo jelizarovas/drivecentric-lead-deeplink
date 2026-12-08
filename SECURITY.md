@@ -7,7 +7,7 @@ This document describes the permission model, IPC trust boundaries, data handlin
 - **`storage`:** Stores user preferences (`chrome.storage.local`), ephemeral recent activity (`chrome.storage.session`), and optional IT-managed policy (`chrome.storage.managed`).
 - **`scripting`:** Injects DriveCentric `MAIN`-world modal/export helpers strictly into verified DriveCentric top-level tabs (`frameIds: [0]`).
 - **No `"tabs"` permission:** Tab discovery uses `chrome.tabs.query({ url: [...] })` scoped solely to DriveCentric `host_permissions` (`https://core.drivecentric.io/*`, `https://*.drivecentric.io/*`, `https://*.drivecentric.com/*`).
-- **Deeplink click interceptor (`link-interceptor.js`):** Runs on `https://*/*` and `http://*/*` (no `file://`) so internal apps on production HTTPS domains as well as development origins (`localhost`, Tailscale `100.x.x.x` / `*.ts.net`, and LAN IPs) work out of the box. Requires `event.isTrusted`, renders toasts inside a **closed Shadow DOM**, and can be restricted to exact origins via `allowedLinkOrigins` in `chrome.storage.managed` or Chrome's `ExtensionSettings` (`runtime_allowed_hosts`).
+- **Deeplink click interceptor (`link-interceptor.js`):** Runs on `https://*/*` and `http://*/*` (no `file://`) so internal apps on any HTTPS or HTTP origin (including `localhost` and private LAN hosts) work out of the box. Requires `event.isTrusted`, renders toasts inside a **closed Shadow DOM**, and can be restricted to exact origins via `allowedLinkOrigins` in `chrome.storage.managed` or Chrome's `ExtensionSettings` (`runtime_allowed_hosts`).
 - **Explicit CSP:** `script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';` on all extension pages. No `web_accessible_resources`.
 
 ## 3-Tier IPC Trust Model (`extension/background.js`)
@@ -42,7 +42,7 @@ IT administrators can lock settings via Google Admin Console, Intune, or Jamf us
 | `modalBehavior` | `"auto-close" \| "stack" \| "block"` | Locks modal handling mode |
 | `checkForUpdates` | `boolean` | Enables/disables GitHub update check |
 | `disableExport` | `boolean` | Disables Smart List CSV export & field scanning |
-| `allowedLinkOrigins` | `string[]` | Restricts web deeplink senders to exact origins or wildcards (e.g. `https://app.company.com`, `http://localhost:*`, `https://*.ts.net`, `http://100.*:*`) |
+| `allowedLinkOrigins` | `string[]` | Restricts web deeplink senders to exact origins or wildcards (e.g. `https://app.company.com`, `https://*.internal.example`, `http://localhost:*`, `http://192.168.*:*`) |
 
 ## OS Protocol Handlers
 

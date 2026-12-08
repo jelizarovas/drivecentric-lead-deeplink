@@ -29,7 +29,7 @@
     },
     "allowedLinkOrigins": {
       "title": "Allowed Deeplink Source Origins",
-      "description": "Optional list of allowed web origins or wildcard patterns (e.g. 'https://app.company.com', 'http://localhost:*', 'https://*.ts.net', 'http://100.*:*'). Empty allows any HTTP(S) origin.",
+      "description": "Optional list of allowed web origins or wildcard patterns (e.g. 'https://app.company.com', 'https://*.internal.example', 'http://localhost:*', 'http://192.168.*:*'). Empty allows any HTTP(S) origin.",
       "type": "array",
       "items": {
         "type": "string"

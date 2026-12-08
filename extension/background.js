@@ -84,11 +84,11 @@ function originMatchesPattern(origin, pattern) {
   const actualHost = parsedOrigin.hostname.toLowerCase();
   if (patHost === actualHost) return true;
   if (patHost.startsWith('*.')) {
-    const suffix = patHost.slice(1); // '.ts.net'
+    const suffix = patHost.slice(1); // '.internal.example'
     return actualHost.endsWith(suffix) && actualHost.length > suffix.length;
   }
-  if (/^\d{1,3}\.\*$/.test(patHost)) {
-    const prefix = patHost.slice(0, -1); // '100.'
+  if (/^\d{1,3}(\.\d{1,3}){0,2}\.\*$/.test(patHost)) {
+    const prefix = patHost.slice(0, -1); // '192.168.' or '10.'
     return actualHost.startsWith(prefix) && /^\d{1,3}(\.\d{1,3}){3}$/.test(actualHost);
   }
   return false;
