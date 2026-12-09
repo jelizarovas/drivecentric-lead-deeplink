@@ -124,10 +124,10 @@
 
   <!-- Preset rows -->
   <rect x="608" y="240" width="232" height="28" rx="6" fill="#302948" stroke="#624BA1"/>
-  <text x="620" y="258" class="f" font-size="11.5" font-weight="600" fill="#FFFFFF">Alex — Active This Month</text>
+  <text x="620" y="258" class="f" font-size="11.5" font-weight="600" fill="#FFFFFF">Alex: Active This Month</text>
   <text x="828" y="258" class="f" font-size="10.5" fill="#C7B6FF" text-anchor="end">Apply</text>
 
   <rect x="608" y="276" width="232" height="28" rx="6" fill="#1C1E24" stroke="#2F323C"/>
-  <text x="620" y="294" class="f" font-size="11.5" font-weight="500" fill="#D1D5DB">Jordan — Untouched Today</text>
+  <text x="620" y="294" class="f" font-size="11.5" font-weight="500" fill="#D1D5DB">Jordan: Untouched Today</text>
   <text x="828" y="294" class="f" font-size="10.5" fill="#9CA3AF" text-anchor="end">Apply</text>
 </svg>

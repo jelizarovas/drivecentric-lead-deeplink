@@ -18,7 +18,7 @@
   <text x="28" y="80" class="f" font-size="18" font-weight="700" fill="#F9FAFB">Zero page edits until you turn them on</text>
   <text x="28" y="106" class="f" font-size="13" fill="#9CA3AF">Out of the box, the extension only handles drivecentric://</text>
   <text x="28" y="125" class="f" font-size="13" fill="#9CA3AF">deeplinks. Open the popup and flip on any DriveCentric</text>
-  <text x="28" y="144" class="f" font-size="13" fill="#9CA3AF">UI tool you want — choices sync across Chrome profiles.</text>
+  <text x="28" y="144" class="f" font-size="13" fill="#9CA3AF">UI tool you want. Choices sync across Chrome profiles.</text>
 
   <rect x="28" y="168" width="380" height="38" rx="8" fill="#1F2229" stroke="#313540"/>
   <text x="42" y="191" class="f" font-size="12" fill="#A5B4FC">IT admins can also lock any toggle via Chrome Managed Policy.</text>
